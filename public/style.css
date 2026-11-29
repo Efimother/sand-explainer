@@ -117,7 +117,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
   left: calc(var(--x) * 1cqw);
   top: calc(var(--y) * 1cqw);
   transform: translate(-50%, -50%) translateY(0.5cqw);
-  font-size: max(calc(var(--fs) * 1cqw), 9px);
+  font-size: max(calc(var(--fs) * 1cqw), calc(var(--fs) * 8px));   /* на ноутбуке сцена ≈750 px: пояснения не мельче 10 px */
   line-height: 1.22;
   font-weight: 500;
   white-space: pre;

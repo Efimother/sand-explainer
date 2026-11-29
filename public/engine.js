@@ -13,9 +13,11 @@ const Z_FAR = -105;         // глубина пространства за пл
 
 export const THEMES = {
   light: {
-    top: [0.42, 0.62, 0.86], mid: [0.62, 0.78, 0.93], low: [0.76, 0.86, 0.95], glow: 0.05, stars: 0, ball: 0.95, back: 1,
+    // небо светлее, песок фигур темнее: контраст к небу ≈4:1 вместо ≈2:1; подсветка — ещё темнее и насыщеннее (≈5:1),
+    // раньше она была темнее обычного лишь на 13% и почти не выделялась
+    top: [0.56, 0.72, 0.90], mid: [0.72, 0.84, 0.95], low: [0.84, 0.91, 0.97], glow: 0.05, stars: 0, ball: 0.95, back: 1,
     sandA: [0.97, 0.86, 0.58], sandB: [0.86, 0.63, 0.29], sandC: [0.52, 0.33, 0.13],
-    fig: [0.66, 0.55, 0.42], hot: [0.50, 0.34, 0.15], haze: [0.62, 0.77, 0.92],
+    fig: [0.52, 0.42, 0.30], hot: [0.40, 0.17, 0.03], haze: [0.72, 0.84, 0.95],
   },
   dark: {
     top: [0.035, 0.07, 0.15], mid: [0.055, 0.10, 0.20], low: [0.075, 0.12, 0.22], glow: 0.06, stars: 1, ball: 0.55,
@@ -174,6 +176,7 @@ export class DotEngine {
     this.last = performance.now();
     this.fps = 60;
     this.quality = Math.min(2.5, Math.max(1.5, (window.devicePixelRatio || 1) * 1.5));   // запас разрешения
+    this.quality0 = this.quality;                                                         // к нему регулятор возвращается
     this.slow = 0;
     this._f = new Float32Array(3);
 
@@ -242,7 +245,10 @@ export class DotEngine {
 
   resize() {
     const c = this.canvas;
-    const w = Math.max(2, Math.round(c.clientWidth * this.quality)), h = Math.max(2, Math.round(c.clientHeight * this.quality));
+    let w = Math.max(2, Math.round(c.clientWidth * this.quality)), h = Math.max(2, Math.round(c.clientHeight * this.quality));
+    // предел — около 8 мегапикселей (4K): больше глаз не видит, а видеокарта на 4K-экране с запасом ×2,5 тянула бы 13–15
+    const MAXPX = 8.3e6;
+    if (w * h > MAXPX) { const k = Math.sqrt(MAXPX / (w * h)); w = Math.round(w * k); h = Math.round(h * k); }
     const changed = c.width !== w || c.height !== h;
     if (changed) { c.width = w; c.height = h; }
     this.pxPerUnit = w / 100;
@@ -304,8 +310,9 @@ export class DotEngine {
     this.ts[i] = this.time + d;
     // стая ещё в воздухе: песчинка отрывается от неё под конец полёта — край за краем, лентой
     if (!quick && this.flockEnd > this.time) {
-      const s = 0.5 + 0.5 * (this.ax[i] * this.flockDir[0] + this.az[i] * this.flockDir[1]);
-      this.ts[i] = this.flockEnd - 0.45 + s * 0.45 + d + Math.random() * 0.1;
+      // стрелки, линии, графики прорисовываются по ходу и после стаи: лента почти не сдвигает их очередь вдоль линии
+      const s = 0.5 + 0.5 * (this.ax[i] * this.flockDir[0] + this.az[i] * this.flockDir[1]), trace = rec.style === 'trace';
+      this.ts[i] = this.flockEnd - 0.45 + s * (trace ? 0.12 : 0.45) + d * (trace ? 1.5 : 1) + Math.random() * 0.1;
     }
     if (k === 3 && rec.emit) {
       this.kind[i] = 5;
@@ -508,9 +515,12 @@ export class DotEngine {
     this.time += dt;
     this.fps += (1 / dt - this.fps) * 0.05;
     // На слабой машине снижаем запас разрешения — песчинки чуть мягче, зато плавно.
+    // Машина снова успевает (закрыли тяжёлую программу) — постепенно возвращаем запас, но не раньше чем через минуту после снижения.
     if (!document.hidden) {
       this.slow = this.fps < 40 ? this.slow + dt : 0;
-      if (this.slow > 2.5 && this.quality > 1) { this.quality = Math.max(1, this.quality - 0.5); this.slow = 0; this.resize(); }
+      this.fast = this.fps > 57 ? (this.fast || 0) + dt : 0;
+      if (this.slow > 2.5 && this.quality > 1) { this.quality = Math.max(1, this.quality - 0.5); this.slow = 0; this.noUpUntil = this.time + 60; this.resize(); }
+      else if (this.fast > 8 && this.quality < this.quality0 && this.time > (this.noUpUntil || 0)) { this.quality = Math.min(this.quality0, this.quality + 0.25); this.fast = 0; this.resize(); }
     }
     try {
       this._step(dt, this.time);
@@ -569,11 +579,18 @@ export class DotEngine {
       if (rec.live) {                                            // форма, меняющаяся во времени: формула или фигура на костях
         const L = rec.live, t = Math.max(0, now - rec.t0), ix = rec.idx, pt = this.pt;
         if (L.frame) L.frame(t);
+        // формулу считаем один раз на точку, а не на каждую песчинку: на одной точке их бывает несколько (слои)
+        const n = rec.n | 0;
+        if (!rec._lc || rec._lc.length !== n * 3) { rec._lc = new Float32Array(n * 3); rec._ls = new Float64Array(n); }
+        const lc = rec._lc, ls = rec._ls;
         for (let j = 0; j < ix.length; j++) {
           const i = ix[j];
           if (kind[i] !== 1 || slot[i] !== rec.slot) continue;
-          L.eval(pt[i], t, _f);
-          tx[i] = _f[0]; ty[i] = _f[1]; tz[i] = _f[2];
+          const p = pt[i], q = p * 3;
+          if (p >= 0 && p < n) {
+            if (ls[p] !== now) { L.eval(p, t, _f); lc[q] = _f[0]; lc[q + 1] = _f[1]; lc[q + 2] = _f[2]; ls[p] = now; }
+            tx[i] = lc[q]; ty[i] = lc[q + 1]; tz[i] = lc[q + 2];
+          } else { L.eval(p, t, _f); tx[i] = _f[0]; ty[i] = _f[1]; tz[i] = _f[2]; }
         }
       }
     }
