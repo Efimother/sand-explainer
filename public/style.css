@@ -108,7 +108,9 @@ button { font: inherit; color: inherit; cursor: pointer; }
 }
 .el { opacity: 0; transition: opacity 0.28s ease; }
 .el.in { opacity: 1; }
-.el.dim.in { opacity: 0.34; }
+.el.dim.in { opacity: 0.6; }                  /* уже рассказано — видно спокойно */
+.el.shadow.in { opacity: 0; }                 /* слайд собран, но об этом ещё не говорили: подпись появится вместе со словом
+                                                 (полупрозрачная подпись была бы нечитаемой — контраст ниже WCAG 1.4.3) */
 
 .lb {
   position: absolute;
@@ -131,6 +133,12 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .lb.a-r { transform: translate(-100%, -50%) translateY(0.5cqw); text-align: right; }
 .el.in .lb.a-l { transform: translate(0, -50%); }
 .el.in .lb.a-r { transform: translate(-100%, -50%); }
+/* «Уменьшить движение» в системе: подписи проявляются на месте, без подъезда и размытия */
+@media (prefers-reduced-motion: reduce) {
+  .lb { transform: translate(-50%, -50%); filter: none; transition: opacity 0.35s ease, color 0.35s ease; }
+  .lb.a-l { transform: translate(0, -50%); }
+  .lb.a-r { transform: translate(-100%, -50%); }
+}
 
 .lb.name { font-weight: 650; letter-spacing: 0.003em; }
 .lb.sub { font-weight: 450; color: var(--muted); }

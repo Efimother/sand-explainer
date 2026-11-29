@@ -18,6 +18,7 @@ const post = (url, body = {}, opts = {}) => fetch(url, { method: 'POST', headers
 const stageEl = $('stage'), statusEl = $('status'), subsEl = $('subs'), railEl = $('rail'), labelsEl = $('labels');
 const crumbsEl = $('crumbs'), timingEl = $('timing'), sourcesEl = $('sources');
 const form = $('askForm'), input = $('q');
+const btnCam = $('btnCam');
 const btnNew = $('btnNew'), btnSearch = $('btnSearch'), btnReplay = $('btnReplay'), btnMute = $('btnMute'), btnTheme = $('btnTheme');
 
 const store = {
@@ -38,7 +39,17 @@ try {
   throw e;
 }
 
+// «Меньше движения» в настройках системы — камера по умолчанию неподвижна, без покачиваний, слайды сменяются растворением.
+// Настройку можно поменять, не перезагружая страницу: следим за ней.
+const motionMq = matchMedia('(prefers-reduced-motion: reduce)');
+let reduceMotion = motionMq.matches;
+motionMq.addEventListener?.('change', e => {
+  reduceMotion = e.matches;
+  if (store.get('cam', null) == null) S.cam = reduceMotion ? 'light' : 'soft';   // камеру, выбранную вручную, не трогаем
+  renderCam();
+});
 const S = {
+  cam: store.get('cam', reduceMotion ? 'light' : 'soft'),
   search: store.get('search', 'auto'),
   muted: store.get('muted', '0') === '1',
   crumbs: [],
@@ -75,6 +86,8 @@ function renderCrumbs() {
   btnNew.hidden = S.crumbs.length === 0;
 }
 
+const CAM_LABEL = { light: 'Камера: свет', soft: 'Камера: мягкая', cinema: 'Камера: кино' };
+function renderCam() { btnCam.textContent = CAM_LABEL[S.cam] || CAM_LABEL.soft; scene.setCamMode(S.cam); engine.still = reduceMotion; }
 const SEARCH_LABEL = { auto: 'Поиск: авто', on: 'Поиск: всегда', off: 'Поиск: выкл' };
 function renderSearch() {
   btnSearch.textContent = SEARCH_LABEL[S.search];
@@ -466,6 +479,12 @@ btnNew.addEventListener('click', async () => {
   input.focus();
 });
 
+btnCam.addEventListener('click', () => {
+  S.cam = { soft: 'light', light: 'cinema', cinema: 'soft' }[S.cam] || 'soft';
+  store.set('cam', S.cam);
+  renderCam();
+});
+
 btnSearch.addEventListener('click', () => {
   S.search = { auto: 'on', on: 'off', off: 'auto' }[S.search];
   store.set('search', S.search);
@@ -513,7 +532,7 @@ document.addEventListener('keydown', e => {
   if (e.key === '/' && document.activeElement !== input) { e.preventDefault(); input.focus(); }
 });
 
-renderSearch(); renderMute(); renderCrumbs();
+renderCam(); renderSearch(); renderMute(); renderCrumbs();
 
 warm();                                                       // страница открылась — модель прогревается (защищённым запросом)
 fetch('/api/state').then(r => r.json()).then(st => {

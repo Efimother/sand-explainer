@@ -888,10 +888,17 @@ export class Scene {
     this.placed = [];             // объекты в ячейках, от старых к новым
     this.placedType = new Map();
     this.specs = new Map();       // описания всех объектов текущего ответа — чтобы вернуть нужный на новый слайд
+    // Как ведёт камера: light — кадр неподвижен, внимание ведут свет и появление; soft — почти неподвижен, лёгкий наезд
+    // к тому, о ком фраза, соседи остаются в кадре; cinema — наезды и повороты (как было). По умолчанию — soft.
+    this.camMode = 'soft';
+    this.revealed = new Set();    // о ком на этом слайде уже рассказали — они видны; остальные пока в тени
+    this.shadowOn = false;        // тени — только на слайдах объяснений (не в сценках «покажи»)
   }
 
   /** Новый ответ: забыть объекты прошлого. */
   forget() { this.specs.clear(); }
+
+  setCamMode(mode) { this.camMode = ['light', 'soft', 'cinema'].includes(mode) ? mode : 'soft'; this._lastShot = null; }
 
   /** Разобрать слайд: по умолчанию — взрывом от середины. */
   clear(style = 'none', keep = null, flight = 1.5) {
@@ -1099,6 +1106,7 @@ export class Scene {
   /** Начало сценки, которая приходит по частям: песок взлетает стаей, камера встаёт на весь холст. */
   showSceneStart() {
     this.clear();
+    this.shadowOn = false;
     this.specs.clear();
     this.engine.flock(1.4);
     this.engine.shot(PULLBACK, 2.2);
@@ -1193,6 +1201,14 @@ export class Scene {
     if (!built.container && !built.link && !built.moving) rects.push(toRect(built.bounds));
     const ends = built.link ? [el.from, el.to].map(v => (typeof v === 'string' || typeof v === 'number' ? String(v).split('.')[0] : null)) : null;
     this.els.set(id, { bounds: built.bounds, rects, node: this._labels(id, built.labels, delay), moving: built.moving, base: { x: num(el.x, 50), y: num(el.y, 26) }, ends });
+    // Заметка сбоку (карточка или текст в ячейке для заметок) — то, что читают, а не слушают: видна сразу, без света.
+    const note = (built.type === 'card' || built.type === 'text') && /^[dn]\d$/.test(String(el.slot ?? ''));
+    if (note) this.revealed.add(id);
+    else if (this.shadowOn && !this.revealed.has(id)) {
+      const r = this.engine.byId.get(id);
+      if (r) { r.levelT = 0.26; r.boost = 0.7; }
+      this.els.get(id).node?.classList.add('shadow');
+    }
     const ids = [id];
     if (built.ring) { ids.push(...this._build({ ...built.ring, id: id + '~' }, id + '~', delay)); this.groups.set(id + '+', ids.slice()); }
     return ids;
@@ -1256,11 +1272,18 @@ export class Scene {
       if (this.groups.has(id)) this.groups.get(id).forEach(p => set.add(p));
       else if (this.els.has(id)) set.add(id);
     }
-    this.engine.focus([...set]);
+    this._hot = [...set];
+    // рассказанное остаётся видимым; связь видна, когда показаны оба её конца
+    for (const id of set) this.revealed.add(id);
+    for (const [lid, rec] of this.els) if (rec.ends && rec.ends.filter(Boolean).every(x => this.revealed.has(x) || (this.groups.get(x) || []).some(p => this.revealed.has(p)))) this.revealed.add(lid);
+    const shadows = this.shadowOn && set.size > 0;
+    this.engine.focus([...set], shadows ? [...this.revealed] : null);
     for (const [id, rec] of this.els) {
       if (!rec.node) continue;
-      rec.node.classList.toggle('hot', set.has(id));
-      rec.node.classList.toggle('dim', set.size > 0 && !set.has(id));
+      const hot = set.has(id), seen = !shadows || this.revealed.has(id);
+      rec.node.classList.toggle('hot', hot);
+      rec.node.classList.toggle('dim', set.size > 0 && !hot && seen);
+      rec.node.classList.toggle('shadow', set.size > 0 && !hot && !seen);
     }
   }
 
@@ -1286,8 +1309,32 @@ export class Scene {
   /** План камеры на элементы: в кадр с полями, крупно; на объёмные тела — под заметным углом. */
   _shotFor(ids, overview = false) {
     const all = !ids || !ids.length;
-    const key = (overview ? 'o:' : 's:') + (ids || []).join('|');
+    const key = this.camMode + (overview ? 'o:' : 's:') + (ids || []).join('|');
     if (this._lastShot && this._lastShot.key === key) return this._lastShot.shot;
+    if (this.camMode !== 'cinema') {
+      // «Свет» и «мягкая»: в кадре весь слайд. «Мягкая» чуть подаётся к тому, о ком фраза, но так, чтобы соседи
+      // оставались в кадре; заметно приближает только мелкую деталь, которую иначе не разглядеть. Без поворотов.
+      const S = this._box([...this.els.keys()]);
+      const fit = b => Math.min(100 / (b.x1 - b.x0 + 10), 56.25 / (b.y1 - b.y0 + 9));
+      let shot = { ...HOME };
+      if (S) shot = { x: (S.x0 + S.x1) / 2 - 50, y: 28.125 - (S.y0 + S.y1) / 2, z: 0, zoom: clamp(fit(S), 0.92, 1.12), yaw: 0, pitch: 0 };
+      const B = this.camMode === 'soft' && !all && !overview ? this._box(ids) : null;
+      if (B && S) {
+        const tiny = Math.max(B.x1 - B.x0, B.y1 - B.y0) < 6;   // мельче ~6% ширины кадра — иначе не разглядеть
+        const zoom = tiny ? Math.min(shot.zoom * 1.35, 1.6) : Math.min(shot.zoom * 1.1, Math.max(shot.zoom, fit(S) * 1.02));
+        const tx = (B.x0 + B.x1) / 2 - 50, ty = 28.125 - (B.y0 + B.y1) / 2, k = tiny ? 0.6 : 0.3;
+        let x = shot.x + (tx - shot.x) * k, y = shot.y + (ty - shot.y) * k;
+        if (!tiny) {                                            // весь слайд должен остаться в кадре
+          const hw = 50 / zoom, hh = 28.125 / zoom;
+          x = clamp(x, S.x1 - 50 - hw, S.x0 - 50 + hw); y = clamp(y, 28.125 - S.y0 - hh, 28.125 - S.y1 + hh);
+          if (!Number.isFinite(x) || S.x1 - S.x0 > 2 * hw) x = shot.x;
+          if (!Number.isFinite(y) || S.y1 - S.y0 > 2 * hh) y = shot.y;
+        }
+        shot = { x, y, z: 0, zoom, yaw: 0, pitch: 0 };
+      }
+      this._lastShot = { key, shot };
+      return shot;
+    }
     const B = this._box(all ? [...this.els.keys()] : ids);
     if (!B) return { ...HOME };
     const w = B.x1 - B.x0, h = B.y1 - B.y0;
@@ -1318,10 +1365,11 @@ export class Scene {
   }
 
   /** Когда диктор называет элемент: ищем в речи слово из его подписи. */
-  _mentionAt(id, words) {
+  _mentionAt(id, words, deep = false) {
     if (!words?.length) return null;
     const el = this.specs.get(id) || {};
-    const text = [el.label, el.title, el.text, el.sub, ...(Array.isArray(el.items) ? el.items.map(it => (it && typeof it === 'object' ? it.label : it)) : [])]
+    const rows = deep && Array.isArray(el.rows) ? el.rows : [];   // строки карточки — только чтобы вывести её из тени
+    const text = [el.label, el.title, el.text, el.sub, ...rows, ...(Array.isArray(el.items) ? el.items.map(it => (it && typeof it === 'object' ? it.label : it)) : [])]
       .filter(v => typeof v === 'string').join(' ').toLowerCase();
     const stems = [...new Set(text.split(/[^a-zа-яё0-9]+/i).filter(w => w.length >= 4).map(w => w.slice(0, Math.min(5, w.length - 1))))];
     if (!stems.length) return null;
@@ -1377,7 +1425,8 @@ export class Scene {
    * поэтому план ставится до того, как диктор назовёт объект, — к слову камера уже на месте.
    */
   _direct(beat, dur, words, start, added, lead) {
-    const end = lead + dur, AHEAD = 1.0, GAP = 1.2;
+    const cinema = this.camMode === 'cinema';
+    const end = lead + dur, AHEAD = cinema ? 1.0 : 0.25, GAP = cinema ? 1.2 : 0.6;
     const shots = this._shots(beat, words, start > 0, added);
     if (!shots.length) { this._cue(start > 0 ? Math.max(0.05, start - 0.6) : 0, [], 1.8, true); return; }
     const t0 = start > 0 ? start - 1.2 : 0;                  // на новом слайде — с мига, когда шар разлетается: камера летит вместе с песком
@@ -1386,8 +1435,26 @@ export class Scene {
       let t = k === 0 || s.at == null ? t0 : Math.max(t0, lead + s.at - AHEAD);
       if (t - last < GAP) t = last + GAP;                       // плану нужно время, иначе камеру дёргает
       if (k > 0 && t > end - 0.6) return;
-      this._cue(t, s.ids, 3.6); last = t;
+      this._cue(t, s.ids, cinema ? 3.6 : 2.2); last = t;
     });
+    // Кого диктор называет, хотя сценарий его не выделил, — выходит из тени в миг, когда его назвали (без света).
+    if (!this.shadowOn) return;
+    const lit = new Set(shots.flatMap(s => s.ids.flatMap(id => this.groups.get(id) || [id])));
+    for (const id of this.placed) {
+      if (lit.has(id) || this.revealed.has(id)) continue;
+      const at = this._mentionAt(id, words, true);
+      if (at == null) continue;
+      const gen = this._camGen, go = () => { if (gen === this._camGen) this._reveal(id); };
+      if (lead + at <= 0.02) go(); else setTimeout(go, (lead + at) * 1000);
+    }
+  }
+
+  /** Вывести объект из тени, не трогая того, кто сейчас в свете. */
+  _reveal(id) {
+    const parts = (this.groups.get(id) || [id]).filter(p => this.els.has(p) && !this.revealed.has(p));
+    if (!parts.length) return;
+    parts.forEach(p => this.revealed.add(p));
+    this.focus(this._hot || []);
   }
 
   /**
@@ -1395,6 +1462,7 @@ export class Scene {
    * Возвращает true, если следующий кадр — на том же слайде и камера знает, куда ехать.
    */
   precue(beat, words) {
+    if (this.camMode !== 'cinema') return false;
     if (!beat || beat.clear || !this.els.size) return false;
     if (beat.layout && layoutOf(beat.layout) !== this.layoutName) return false;
     if ((beat.add || []).some(x => x && typeof x === 'object' && !isLink(x) && !(this.els.has(String(x.id)) || this.groups.has(String(x.id))))) return false;
@@ -1471,6 +1539,7 @@ export class Scene {
     // Слайд рождается из песка целиком: песок взлетает стаей, стая меняет форму, а под конец полёта
     // лентами стекает во все элементы слайда сразу.
     const assembling = newSlide || (!this.els.size && items.some(e => !isLink(e)));
+    if (assembling) { this.revealed = new Set(); this.shadowOn = true; }
     // сколько ещё летит стая: на новом слайде — 1,3 с; на первом — сколько осталось от взлёта по раскадровке (не продлеваем);
     // если раскадровки не было или стая уже села (модель ответила поздно, зритель и так ждал) — короткий взлёт
     const now = this.engine.time, flying = this.engine.flockEnd > now;
@@ -1486,7 +1555,10 @@ export class Scene {
     this._labelExtra = 0;
     if (assembling) { this._stage = null; this._lastShot = null; }
     // пауза перед голосом: новый слайд должен успеть собраться; между фразами — вдох, камера уже в пути
-    const lead = assembling ? FE + 0.45 : precued ? 0.45 : 0.8;
+    // пауза между фразами: камере, которая ездит, нужно время на переезд; свету — только вдох
+    let lead = assembling ? FE + 0.45 : this.camMode === 'cinema' ? (precued ? 0.45 : 0.8) : this.camMode === 'soft' ? 0.42 : 0.32;
+    // «меньше движения»: новый слайд проявляется растворением — голос ждёт, пока кадр станет почти виден
+    if (assembling) lead = Math.max(lead, this.engine.fadeLeft() - 0.15);
     // start — когда слайд собран; камера трогается к первому объекту за 1,2 с до этого, вместе с лентами песка
     this._direct(beat, dur, words, assembling ? FE + 0.9 : 0, added, lead);
     return lead;

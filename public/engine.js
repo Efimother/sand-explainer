@@ -49,6 +49,7 @@ uniform float uCamD;             // фокусное расстояние (пр�
 uniform float uD;                // где сейчас камера: ближе — крупнее план и сильнее перспектива
 uniform vec3 uTgt;               // куда смотрит камера
 uniform float uBase;
+uniform float uFade;             // 1 — видно; при «меньше движения» смена слайда идёт растворением через 0
 uniform vec3 uSandA, uSandB, uSandC, uFig, uHot, uHaze;
 varying vec4 vCol;
 varying float vSoft;
@@ -73,7 +74,7 @@ void main() {
   float role = aAttr.z;
   vec3 c = role <= 1.0 ? mix(sand, deep, role) : mix(deep, hot, role - 1.0);
   c = mix(c, uHaze, far * 0.62);                             // дальние тонут в дымке
-  vCol = vec4(c, aAttr.y * small * small / (1.0 + blur * blur * 5.0));
+  vCol = vec4(c, uFade * aAttr.y * small * small / (1.0 + blur * blur * 5.0));
   vSoft = aAttr.w;                                           // зерно: своя форма и поворот
 }`;
 
@@ -138,6 +139,8 @@ function program(gl, vs, fs, attribs) {
   return p;
 }
 
+const SHADOW = 0.26;           // яркость «тени»: слайд уже собран, но о предмете ещё не говорили
+
 export class DotEngine {
   constructor(canvas, { count = 24000, theme = 'light' } = {}) {
     this.canvas = canvas;
@@ -163,6 +166,8 @@ export class DotEngine {
     this.camV = { x: 0, y: 0, z: 0, zoom: 0, yaw: 0, pitch: 0 };
     this.camK = 1.6;
     this.drift = 0;             // 1 — камера медленно облетает сценку
+    this.still = false;         // «меньше движения» (настройка системы): без покачиваний и облётов, смена слайда растворением
+    this.fadeK = 1; this.fadeT0 = null;
     // стая: пока она в воздухе (до flockEnd), свободный песок летит не в шар, а в её меняющуюся форму
     this.flockT0 = 0; this.flockEnd = 0; this.flockLv = 0; this.flockSeed = 0; this.flockDir = [1, 0];
     this.time = 0;
@@ -200,7 +205,7 @@ export class DotEngine {
     gl.bindBuffer(gl.ARRAY_BUFFER, this.buf);
     gl.bufferData(gl.ARRAY_BUFFER, this.out.byteLength, gl.DYNAMIC_DRAW);
     const U = n => gl.getUniformLocation(this.prog, n);
-    this.uni = { rot: U('uRot'), scale: U('uScale'), camD: U('uCamD'), D: U('uD'), tgt: U('uTgt'), base: U('uBase'), haze: U('uHaze'),
+    this.uni = { rot: U('uRot'), scale: U('uScale'), camD: U('uCamD'), D: U('uD'), tgt: U('uTgt'), base: U('uBase'), fade: U('uFade'), haze: U('uHaze'),
       sandA: U('uSandA'), sandB: U('uSandB'), sandC: U('uSandC'), fig: U('uFig'), hot: U('uHot') };
   }
 
@@ -326,10 +331,13 @@ export class DotEngine {
   _rebalance() {
     const live = [];
     let W = 0;
-    for (const rec of this.byId.values()) if (rec.started) { live.push(rec); W += rec.n; }
-    if (!W) return;
+    let points = 0;
+    for (const rec of this.byId.values()) if (rec.started) { live.push(rec); points += rec.n; }
+    if (!points) return;
+    const weight = rec => rec.n * (points < this.N * 0.6 && !this.still ? rec.boost || 1 : 1);   // при «меньше движения» песок между фигурами не перетекает
+    for (const rec of live) W += weight(rec);
     let left = this.N;
-    live.forEach((rec, k) => { rec.quota = k === live.length - 1 ? left : Math.floor(this.N * rec.n / W); left -= rec.quota; });
+    live.forEach((rec, k) => { rec.quota = k === live.length - 1 ? left : Math.floor(this.N * weight(rec) / W); left -= rec.quota; });
     const now = this.time, { kind } = this;
     for (const rec of live) {                          // у кого песка больше доли — отдаёт верхние слои
       while (rec.idx.length > rec.quota) { const i = rec.idx.pop(); kind[i] = 0; this.slot[i] = -1; this.ts[i] = now; }
@@ -437,16 +445,48 @@ export class DotEngine {
     if (this.flockEnd > now) { this.flockEnd = Math.max(this.flockEnd, now + dur); return; }
     this.flockT0 = now; this.flockEnd = now + dur; this.flockSeed = Math.random() * 60;
     const a = Math.random() * 6.2832; this.flockDir = [Math.cos(a), Math.sin(a)];
+    if (this.still) this.fadeT0 = now;          // «меньше движения»: стаю не видно — кадр гаснет, песок встаёт на места, кадр проявляется
+  }
+
+  /**
+   * Растворение вместо полёта (только при «меньше движения»): 0,25 с гаснет, пока стая летит и песок стекает
+   * в фигуры — темно, и песок сразу ставится на место; потом за 0,45 с проявляется уже собранный кадр.
+   */
+  _darkUntil() {
+    let tEnd = this.flockEnd + 0.5;                // темно, пока стая «летит» и пока не начались все фигуры слайда
+    for (const rec of this.byId.values()) if (!rec.started) tEnd = Math.max(tEnd, rec.t0 + 0.1);
+    return tEnd;
+  }
+  /** Через сколько секунд растворение закончится и кадр будет виден целиком (0 — растворения нет). */
+  fadeLeft() { return this.still && this.fadeT0 != null ? Math.max(0, this._darkUntil() + 0.45 - this.time) : 0; }
+
+  _fade(now) {
+    if (!this.still || this.fadeT0 == null) { this.fadeK = 1; return null; }
+    const out = Math.min(1, (now - this.fadeT0) / 0.25), back = (now - this._darkUntil()) / 0.45;
+    this.fadeK = back > 0 ? Math.min(1, back) : 1 - out;
+    if (back >= 1) this.fadeT0 = null;
+    if (this.fadeK < 0.02) return 'dark';       // темно: песок ставится на место без зрителя
+    return back > 0 ? null : 'hold';             // гаснет: песок стоит, пока его видно
   }
 
   /** Подсветить элементы; остальные чуть приглушить. Пустой список — все ровно. */
-  focus(ids) {
+  /**
+   * Подсветка: hot — о ком фраза (в свете, коротко «вздыхает», к нему перетекает песок); shown — уже показанные
+   * (видны спокойно); остальные — в тени (слайд собран, но ещё не рассказан). Пустой hot — всё ровно, без теней.
+   */
+  focus(ids, shown = null) {
     const set = new Set((ids || []).filter(id => this.byId.has(id)));
+    const seen = shown ? new Set(shown) : null;
+    let boostChanged = false;
     for (const [id, rec] of this.byId) {
+      let boost = 1;
       if (!set.size) { rec.levelT = 0.94; rec.roleT = 1; rec.lit = false; }
-      else if (set.has(id)) { if (!rec.lit) rec.popAt = this.time; rec.lit = true; rec.levelT = 1; rec.roleT = 2; }   // герой фразы: в свете, и коротко «вздыхает»
-      else { rec.levelT = 0.4; rec.roleT = 1; rec.lit = false; }                                                    // остальные — в тени
+      else if (set.has(id)) { if (!rec.lit) rec.popAt = this.time; rec.lit = true; rec.levelT = 1; rec.roleT = 2; boost = 1.6; }
+      else if (!seen || seen.has(id)) { rec.levelT = 0.6; rec.roleT = 1; rec.lit = false; }
+      else { rec.levelT = SHADOW; rec.roleT = 1; rec.lit = false; boost = 0.7; }
+      if ((rec.boost || 1) !== boost) { rec.boost = boost; boostChanged = true; }
     }
+    if (boostChanged) this._rebalance();                         // песок перетекает туда, о чём говорят
   }
 
   /** Где сейчас центр движущегося тела (в координатах холста) — чтобы подпись шла за ним. */
@@ -524,7 +564,7 @@ export class DotEngine {
       rec.level += (rec.levelT - rec.level) * Math.min(1, dt * 5);
       rec.role += (rec.roleT - rec.role) * Math.min(1, dt * 4);
       const pq = now - rec.popAt;
-      rec.popS = pq >= 0 && pq < 0.8 ? 1 + 0.07 * Math.sin(pq / 0.8 * Math.PI) : 1;        // вышел на сцену — на миг подался к зрителю
+      rec.popS = pq >= 0 && pq < 0.8 && !this.still ? 1 + 0.07 * Math.sin(pq / 0.8 * Math.PI) : 1;        // вышел на сцену — на миг подался к зрителю
       if (rec.xf) this._xform(rec, now);
       if (rec.live) {                                            // форма, меняющаяся во времени: формула или фигура на костях
         const L = rec.live, t = Math.max(0, now - rec.t0), ix = rec.idx, pt = this.pt;
@@ -579,9 +619,10 @@ export class DotEngine {
     const ct = Math.cos(0.38), st = Math.sin(0.38), top = CY - 2;
     const aK = Math.min(1, dt * 7), rK = Math.min(1, dt * 5);
 
+    const fade = this._fade(now);                                // «меньше движения»: смена слайда растворением
     for (let i = 0; i < N; i++) {
       let k = kind[i];
-      const waiting = k !== 0 && now < ts[i];                    // назначена в фигуру, но её очередь ещё не пришла
+      const waiting = k !== 0 && now < ts[i] && fade !== 'dark';  // назначена в фигуру, но её очередь ещё не пришла (в темноте очереди нет)
       if (waiting) k = 0;
       let gx = 0, gy = 0, gz = 0, ks = 0, cs = 0, aT = 0, rT = 0, move = true;
 
@@ -720,6 +761,8 @@ export class DotEngine {
         move = false; aT = al[i]; rT = rl[i];                    // неизвестный вид — песчинка просто стоит
       }
 
+      if (fade === 'hold') { vx[i] = vy[i] = vz[i] = 0; move = false; }
+      else if (fade === 'dark' && k !== 0 && move) { px[i] = gx; py[i] = gy; pz[i] = gz; vx[i] = vy[i] = vz[i] = 0; ap[i] = 0; al[i] = aT; move = false; }
       if (move) {
         vx[i] += ((gx - px[i]) * ks - vx[i] * cs) * dt;
         vy[i] += ((gy - py[i]) * ks - vy[i] * cs) * dt;
@@ -749,9 +792,10 @@ export class DotEngine {
       CV[key] += ((CT[key] - C[key]) * kc * kc - 2 * kc * CV[key]) * h;
       C[key] += CV[key] * h;
     }
-    const hand = 1 / Math.sqrt(C.zoom);                          // на крупном плане «ручная камера» спокойнее
-    this.yaw = C.yaw + this.drift * 0.13 * Math.sin(now * 0.33) + ((Math.sin(now * 0.11) * 0.04 + m.x * 0.06) * this.calm + this.orbitK * 0.22 * Math.sin(now * 0.07)) * hand;
+    const hand = this.still ? 0 : 1 / Math.sqrt(C.zoom);         // на крупном плане «ручная камера» спокойнее; «меньше движения» — совсем без неё
+    this.yaw = C.yaw + (this.still ? 0 : this.drift * 0.13 * Math.sin(now * 0.33)) + ((Math.sin(now * 0.11) * 0.04 + m.x * 0.06) * this.calm + this.orbitK * 0.22 * Math.sin(now * 0.07)) * hand;
     this.pitch = C.pitch + ((Math.cos(now * 0.09) * 0.018 - m.y * 0.035) * this.calm + this.orbitK * 0.08 * Math.sin(now * 0.053)) * hand;
+    if (fade === 'dark') for (const key in C) { C[key] = CT[key]; CV[key] = 0; }   // кадр погас — камера сразу на новом плане
   }
 
   _draw() {
@@ -786,6 +830,7 @@ export class DotEngine {
     gl.uniform1f(U.D, CAM_D / this.cam.zoom);
     gl.uniform3f(U.tgt, this.cam.x, this.cam.y, this.cam.z);
     gl.uniform1f(U.base, this.base);
+    gl.uniform1f(U.fade, this.fadeK);
     gl.uniform3fv(U.haze, T.haze);
     gl.uniform3fv(U.sandA, T.sandA); gl.uniform3fv(U.sandB, T.sandB); gl.uniform3fv(U.sandC, T.sandC);
     gl.uniform3fv(U.fig, T.fig); gl.uniform3fv(U.hot, T.hot);
