@@ -1,0 +1,12 @@
+{
+  "name": "sand-explainer",
+  "private": true,
+  "description": "Объяснения и анимации, которые собираются из песчинок: Claude Code CLI + ElevenLabs + WebGL",
+  "license": "MIT",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test \"test/*.test.mjs\"",
+    "bench": "node tools/bench.mjs"
+  },
+  "engines": { "node": ">=20" }
+}

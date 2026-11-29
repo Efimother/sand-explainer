@@ -138,11 +138,14 @@ export class DotEngine {
     const gl = canvas.getContext('webgl', { alpha: false, antialias: false, depth: false, stencil: false, powerPreference: 'high-performance' });
     if (!gl) throw new Error('WebGL недоступен в этом браузере');
     this.gl = gl;
+    this.lost = false;
+    // видеодрайвер может отобрать контекст (сон, обновление драйвера, нехватка памяти) — ждём и пересоздаём ресурсы
+    canvas.addEventListener('webglcontextlost', ev => { ev.preventDefault(); this.lost = true; });
+    canvas.addEventListener('webglcontextrestored', () => { this._initGL(); this.lost = false; this.resize(); });
 
     this.slots = [];            // элементы схемы по номеру слота
     this.byId = new Map();
-    this.think = null;          // (прежний отдельный шар ожидания больше не используется)
-    this.thinkOn = false; this.thinkMode = 'think'; this.thinkLv = 0; this.searchLv = 0; this.ballA = 0; this.flowA = 0; this.ringA = 0;          // шар из песка, пока ждём ответ
+    this.thinkOn = false; this.thinkMode = 'think'; this.thinkLv = 0; this.searchLv = 0; this.flowA = 0;          // шар из песка, пока ждём ответ
     this.busy = 0;              // 0 — покой, 1 — на экране схема (свободный песок отходит на второй план)
     this.theme = THEMES[theme] || THEMES.light;
     this.mouse = { x: 0, y: 0, tx: 0, ty: 0 };
@@ -152,7 +155,6 @@ export class DotEngine {
     this.camT = { ...this.cam };
     this.camV = { x: 0, y: 0, z: 0, zoom: 0, yaw: 0, pitch: 0 };
     this.camK = 1.6;
-    this.boomAt = 0;
     this.drift = 0;             // 1 — камера медленно облетает сценку
     // стая: пока она в воздухе (до flockEnd), свободный песок летит не в шар, а в её меняющуюся форму
     this.flockT0 = 0; this.flockEnd = 0; this.flockLv = 0; this.flockSeed = 0; this.flockDir = [1, 0];
@@ -202,10 +204,10 @@ export class DotEngine {
       px: f(), py: f(), pz: f(), vx: f(), vy: f(), vz: f(),
       ax: f(), ay: f(), az: f(), br: f(),              // своё место в шаре: направление и глубина
       tx: f(), ty: f(), tz: f(),                       // место в фигуре (в мире либо в осях самого тела)
-      u: f(), w: f(), ts: f(), bb: f(), kk: f(),       // параметры кривой, время старта, плотность, жёсткость
+      u: f(), ts: f(), bb: f(), kk: f(),               // параметры кривой, время старта, плотность, жёсткость
       sz: f(), szA: f(), sd: f(), shade: f(),
-      al: f(), rl: f(), stamp: f(),                    // непрозрачность, роль цвета, когда освободилась
-      kind: new Uint8Array(N),                         // 0 свободна · 1 в фигуре · 2 поток · 3 шар · 4 рой
+      al: f(), rl: f(),                                // непрозрачность, роль цвета
+      kind: new Uint8Array(N),                         // 0 свободна · 1 в фигуре · 2 поток · 4 рой · 5 излучатель
       jx: f(), jy: f(), jz: f(),                       // сдвиг от своей точки фигуры (слои песка)
       pt: new Int32Array(N),                           // какая точка фигуры досталась песчинке
       ap: new Uint8Array(N),                           // как подлетает: 0 прямо · 1 сверху · 2 закручиваясь
@@ -222,7 +224,6 @@ export class DotEngine {
       this.shade[i] = Math.pow(Math.random(), 1.2);              // светлых песчинок больше, тёмные — вкраплениями
       this.szA[i] = 0.75 + Math.random() * 0.75 + (Math.random() < 0.05 ? 0.7 : 0);
       this.sz[i] = this.szA[i];
-      this.stamp[i] = -1e9;
       this.ts[i] = -1e9;
     }
   }
@@ -230,9 +231,11 @@ export class DotEngine {
   resize() {
     const c = this.canvas;
     const w = Math.max(2, Math.round(c.clientWidth * this.quality)), h = Math.max(2, Math.round(c.clientHeight * this.quality));
-    if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+    const changed = c.width !== w || c.height !== h;
+    if (changed) { c.width = w; c.height = h; }
     this.pxPerUnit = w / 100;
     this.base = Math.max(1.5 * this.quality, DOT_UNITS * this.pxPerUnit);
+    if (changed && this.out && !this.lost) { try { this._draw(); } catch {} }
   }
 
   get freeCount() { let n = 0; for (let i = 0; i < this.N; i++) if (this.kind[i] === 0) n++; return n; }
@@ -249,7 +252,6 @@ export class DotEngine {
       const i = idx[j];
       this.kind[i] = 0; this.slot[i] = -1; this.ap[i] = 0;
       this.sz[i] = this.szA[i];
-      this.stamp[i] = now;
       this.ts[i] = now;
       if (style === 'burst') {
         const dx = this.px[i] - cx, dy = this.py[i] - cy, d = Math.hypot(dx, dy) + 0.6, p = 14 + Math.random() * 28;
@@ -323,7 +325,10 @@ export class DotEngine {
     live.forEach((rec, k) => { rec.quota = k === live.length - 1 ? left : Math.floor(this.N * rec.n / W); left -= rec.quota; });
     const now = this.time, { kind } = this;
     for (const rec of live) {                          // у кого песка больше доли — отдаёт верхние слои
-      while (rec.idx.length > rec.quota) { const i = rec.idx.pop(); kind[i] = 0; this.slot[i] = -1; this.stamp[i] = now; this.ts[i] = now; }
+      while (rec.idx.length > rec.quota) { const i = rec.idx.pop(); kind[i] = 0; this.slot[i] = -1; this.ts[i] = now; }
+      // песка меньше, чем точек (плотная сценка): оставшимся песчинкам — точки по всей фигуре, а не только начало,
+      // иначе у прежней фигуры пропадал «хвост» — например, низ заливки
+      if (rec.quota < rec.n && rec.idx.length) for (let j = 0; j < rec.idx.length; j++) this._attach(rec, rec.idx[j], j, true);
     }
     const free = [];
     for (let i = 0; i < this.N; i++) if (kind[i] === 0) free.push(i);
@@ -427,9 +432,6 @@ export class DotEngine {
     const a = Math.random() * 6.2832; this.flockDir = [Math.cos(a), Math.sin(a)];
   }
 
-  /** Через delay секунд шар разлетается во все стороны — его песок летит в фигуры слайда. */
-  explode(delay = 0) { this.boomAt = this.time + Math.max(0.001, delay); }
-
   /** Подсветить элементы; остальные чуть приглушить. Пустой список — все ровно. */
   focus(ids) {
     const set = new Set((ids || []).filter(id => this.byId.has(id)));
@@ -463,8 +465,12 @@ export class DotEngine {
       this.slow = this.fps < 40 ? this.slow + dt : 0;
       if (this.slow > 2.5 && this.quality > 1) { this.quality = Math.max(1, this.quality - 0.5); this.slow = 0; this.resize(); }
     }
-    this._step(dt, this.time);
-    this._draw();
+    try {
+      this._step(dt, this.time);
+      if (!this.lost) this._draw();
+    } catch (err) {
+      if ((this._errs = (this._errs || 0) + 1) <= 3) console.error('сбой в кадре движка', err);
+    }
     this._raf = requestAnimationFrame(this._tick);
   }
 
@@ -526,19 +532,14 @@ export class DotEngine {
     }
     const busyT = this.byId.size > 0 ? 1 : 0;
     this.busy += (busyT - this.busy) * Math.min(1, dt * 2.2);
-    // Свободный песок при схеме отходит на второй план, а тот, что перед схемой, почти гаснет — фигуры читаются чисто.
-    const freeA = 0.86 - 0.5 * this.busy;
 
     // Шар — дом всего песка: в покое и пока модель думает, весь свободный песок живёт в нём,
     // из него рождаются фигуры и в него же возвращаются.
     this.thinkLv += ((this.thinkOn ? 1 : 0) - this.thinkLv) * Math.min(1, dt * 2.5);
     this.searchLv += ((this.thinkOn && this.thinkMode === 'search' ? 1 : 0) - this.searchLv) * Math.min(1, dt * 3);
     const tl = this.thinkLv;
-    this.ballA += dt * (0.2 + 1.1 * tl);
-    const ca = Math.cos(this.ballA), sa = Math.sin(this.ballA);
     const R = 10 * (1 + 0.022 * Math.sin(now * 1.2) + 0.03 * tl * Math.sin(now * 3.1));     // спокойное дыхание
     this.flowA += dt * (0.16 + 0.55 * tl);                                                   // течение по поверхности
-    this.ringA += dt * (0.22 + 0.9 * tl + 0.5 * this.searchLv);                              // вращение кольца
     // Жидкая поверхность, как у парящей капли: четыре медленных волны-вздутия, их направления плавно поворачиваются.
     const lq = 1 + 0.6 * tl, lw = 1 + 1.2 * tl;
     const W = this._lq || (this._lq = new Float32Array(20));
@@ -549,15 +550,6 @@ export class DotEngine {
     }
     // парение: шар медленно дрейфует в воздухе
     const fx = 1.5 * Math.sin(now * 0.23) + 0.6 * Math.sin(now * 0.51 + 1.3), fy = 1.5 + 1.1 * Math.sin(now * 0.31 + 1), fz = 2.2 * Math.sin(now * 0.19 + 0.4);
-    if (this.boomAt && now >= this.boomAt) {
-      this.boomAt = 0;
-      for (let i = 0; i < N; i++) {
-        const dx = px[i] - fx, dy = py[i] - fy, dz = pz[i] - fz, d = Math.hypot(dx, dy, dz);
-        if (d > 17) continue;                                    // только то, что было в шаре
-        const p = 26 + Math.random() * 38, q = 1 / (d + 0.4);
-        vx[i] += dx * q * p; vy[i] += dy * q * p; vz[i] += dz * q * p + 6 + Math.random() * 10;
-      }
-    }
     // ── стая: общая форма на этот кадр ──
     this.flockLv += ((this.flockEnd > now ? 1 : 0) - this.flockLv) * Math.min(1, dt * (this.flockEnd > now ? 6 : 1.4));
     const FL = this.flockLv;
@@ -718,13 +710,7 @@ export class DotEngine {
         ks = 12; cs = 5.5;
         aT = bb[i] * e.level; rT = e.role;
       } else {
-        // шар: единичный вектор (tx,ty,tz) вращаем вокруг наклонной оси; шар дышит
-        const bx = tx[i] * ca + tz[i] * sa, bz = tz[i] * ca - tx[i] * sa, by = ty[i];
-        const rr = R * u[i] * (1 + 0.06 * Math.sin(now * 3.1 + by * 4.0));          // по шару бежит рябь
-        gx = rr * bx; gy = 1.5 + rr * (by * ct - bz * st); gz = rr * (by * st + bz * ct);
-        ks = 15; cs = 6.2;
-        aT = 0.35 + 0.65 * (gz / R * 0.5 + 0.5);
-        rT = 1 + thTint;
+        move = false; aT = al[i]; rT = rl[i];                    // неизвестный вид — песчинка просто стоит
       }
 
       if (move) {
@@ -732,6 +718,9 @@ export class DotEngine {
         vy[i] += ((gy - py[i]) * ks - vy[i] * cs) * dt;
         vz[i] += ((gz - pz[i]) * ks - vz[i] * cs) * dt;
         px[i] += vx[i] * dt; py[i] += vy[i] * dt; pz[i] += vz[i] * dt;
+        if (px[i] !== px[i] || py[i] !== py[i] || pz[i] !== pz[i]) {
+          px[i] = gx === gx ? gx : 0; py[i] = gy === gy ? gy : 0; pz[i] = gz === gz ? gz : 0; vx[i] = vy[i] = vz[i] = 0;
+        }
       }
       al[i] += (aT - al[i]) * aK;
       rl[i] += (rT - rl[i]) * rK;

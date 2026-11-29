@@ -6,6 +6,12 @@ import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
+import { ObjectStream, SvgStream, parseLoose, salvageBeat, partialSay, partialQueries, partialNames } from './lib/stream.mjs';
+import { ScriptNormalizer, cleanSay, plainSay, voiceSay, knownIcon, knownSolid } from './lib/normalize.mjs';
+import { createLibrary, normKey } from './lib/library.mjs';
+import { requestProblem } from './lib/guard.mjs';
+import { validateScript } from './lib/validate.mjs';
 
 const ROOT = import.meta.dirname;
 const PUBLIC = path.join(ROOT, 'public');
@@ -24,40 +30,11 @@ function showPrompt() {
 // scenes/*.json — эталоны, написанные руками; scenes/auto/*.json — то, что собрала модель. Ключи — запросы, на которые сценка отвечает.
 
 const SCENES = path.join(ROOT, 'scenes');
-const SCENES_AUTO = path.join(SCENES, 'auto');
-const normKey = s => String(s || '').toLowerCase().replace(/ё/g, 'е').replace(/[^a-zа-я0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim();
-// сравниваем по основам слов, без порядка: «бег собаки» = «собаки бег»; служебные слова не в счёт
-const STOP = new Set(['как', 'мне', 'нам', 'пожалуйста', 'анимацию', 'анимация', 'анимации', 'the', 'a', 'an', 'of', 'это', 'просто', 'какой', 'нибудь', 'какую', 'красивый', 'красивую']);
-const stems = s => [...new Set(normKey(s).split(' ').filter(w => w.length >= 2 && !STOP.has(w)).map(w => w.slice(0, 4)))].sort().join(' ');
-
-function loadScenes() {
-  const out = [];
-  for (const dir of [SCENES, SCENES_AUTO]) {
-    let names = [];
-    try { names = fs.readdirSync(dir).filter(n => n.endsWith('.json')); } catch {}
-    for (const n of names) {
-      try {
-        const j = JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8'));
-        if ((Array.isArray(j.parts) && j.parts.length) || typeof j.svg === 'string') out.push({ file: path.join(dir, n), auto: dir === SCENES_AUTO, ...j });
-      } catch {}
-    }
-  }
-  return out;
-}
-function findScene(subject) {
-  const want = stems(subject);
-  if (!want) return null;
-  return loadScenes().find(s => (s.keys || []).some(k => stems(k) === want)) || null;
-}
-function saveScene(subject, spec) {
-  try {
-    fs.mkdirSync(SCENES_AUTO, { recursive: true });
-    const slug = normKey(subject).replace(/ /g, '-').slice(0, 60) || 'scene';
-    const keys = [...new Set([normKey(subject), ...(Array.isArray(spec.keys) ? spec.keys.map(normKey) : [])])].filter(Boolean).slice(0, 8);
-    const body = { title: spec.title, keys, made: new Date().toISOString().slice(0, 10), ...(spec.svg ? { svg: spec.svg } : { parts: spec.parts }) };
-    if (spec.refined) body.refined = true;
-    fs.writeFileSync(path.join(SCENES_AUTO, slug + '.json'), JSON.stringify(body, null, 1));
-  } catch (err) { log('сценку не удалось сохранить:', String(err.message || err)); }
+const library = createLibrary(SCENES, (...a) => log(...a));
+// Замеры (только время этапов и исправления, без текста вопросов) — в data/, она не попадает в репозиторий.
+const DATA = path.join(ROOT, 'data');
+function writeMetric(obj) {
+  try { fs.mkdirSync(DATA, { recursive: true }); fs.appendFileSync(path.join(DATA, 'metrics.jsonl'), JSON.stringify({ at: new Date().toISOString(), ...obj }) + '\n'); } catch {}
 }
 
 /** «Покажи водопад» → { subject: 'водопад', fresh } — просьба показать анимацию, а не объяснить. Иначе null. */
@@ -73,7 +50,7 @@ function showRequest(q) {
 function systemPrompt() {
   try { promptCache = fs.readFileSync(path.join(ROOT, 'prompt.md'), 'utf8'); } catch {}
   // Живые сценки из библиотеки можно ставить на слайды объяснений: модель называет сценку, сервер подставляет её части.
-  const names = [...new Set(loadScenes().map(sc => normKey(sc.title || (sc.keys || [])[0])).filter(Boolean))].slice(0, 60);
+  const names = library.names().slice(0, 60);
   if (!names.length) return promptCache;
   return promptCache + `
 
@@ -82,11 +59,19 @@ function systemPrompt() {
 `;
 }
 
-/** Сценка на слайде задана именем — подставляем её части из библиотеки. */
+/** Сценка на слайде задана именем — подставляем её части из библиотеки. Свой рисунок модели не подменяем. */
 function inlineScene(el) {
-  if (!el || typeof el !== 'object' || String(el.t || el.type).toLowerCase() !== 'scene' || Array.isArray(el.parts)) return el;
-  const sc = findScene(el.name || el.label || '');
+  if (!el || typeof el !== 'object' || String(el.t || el.type).toLowerCase() !== 'scene') return el;
+  if (Array.isArray(el.parts) || typeof el.svg === 'string' || !el.name) return el;
+  const sc = library.find(el.name);
   return sc ? { ...el, ...(sc.svg ? { svg: sc.svg } : { parts: sc.parts }) } : el;
+}
+
+/** Инструкция модели — файлом: в аргументе запуска она упиралась бы в предел длины командной строки Windows. */
+function promptFile(text) {
+  const f = path.join(CLAUDE_CWD, 'system-' + crypto.createHash('sha1').update(text).digest('hex').slice(0, 12) + '.md');
+  if (!fs.existsSync(f)) fs.writeFileSync(f, text);
+  return f;
 }
 
 const log = (...a) => console.log(new Date().toISOString().slice(11, 23), ...a);
@@ -153,7 +138,7 @@ class ClaudeProc {
     } else {
       args.push('--model', cfg.claude.model, '--effort', cfg.claude.effort || 'low', '--tools', 'WebSearch', '--allowedTools', 'WebSearch');
     }
-    args.push('--system-prompt', show ? showPrompt() : systemPrompt());
+    args.push('--system-prompt-file', promptFile(show ? showPrompt() : systemPrompt()));
     this.child = spawn(CLAUDE_BIN, args, { cwd: CLAUDE_CWD, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     let buf = '';
     this.child.stdout.setEncoding('utf8');
@@ -271,9 +256,10 @@ function wordsFromAlignment(al) {
   return { words: words.map(w => [w[0], r3(w[1]), r3(w[2])]), dur: en.length ? r3(en[en.length - 1]) : 0 };
 }
 
-async function synth(text, prevText) {
+async function synth(text, prevText, signal) {
   await ttsSlots.acquire();
   try {
+    if (signal?.aborted) throw new Error('отменено');
     const t = cfg.tts;
     const url = `https://api.elevenlabs.io/v1/text-to-speech/${t.voiceId}/with-timestamps?output_format=${t.format || 'mp3_22050_32'}`;
     const body = { text, model_id: t.model };
@@ -285,7 +271,7 @@ async function synth(text, prevText) {
         method: 'POST',
         headers: { 'xi-api-key': EL.key, 'content-type': 'application/json' },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(20000),
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20000)]) : AbortSignal.timeout(20000),
       });
       if (r.ok) {
         const j = await r.json();
@@ -300,42 +286,7 @@ async function synth(text, prevText) {
 
 // ───────────────────────── разбор потока модели ─────────────────────────
 
-// Вытаскивает из потока текста JSON-объекты верхнего уровня по мере их закрытия.
-// Не зависит от переносов строк: переживёт и NDJSON, и «красивый» JSON, и обёртку-массив.
-class ObjectStream {
-  constructor({ onObject, onPartial }) {
-    this.onObject = onObject; this.onPartial = onPartial;
-    this.cur = ''; this.depth = 0; this.inStr = false; this.esc = false;
-  }
-  feed(chunk) {
-    for (const c of chunk) {
-      if (this.depth === 0) {
-        if (c === '{') { this.depth = 1; this.cur = '{'; }
-        continue;
-      }
-      this.cur += c;
-      if (this.inStr) {
-        if (this.esc) this.esc = false;
-        else if (c === '\\') this.esc = true;
-        else if (c === '"') this.inStr = false;
-        continue;
-      }
-      if (c === '"') this.inStr = true;
-      else if (c === '{') this.depth++;
-      else if (c === '}') {
-        this.depth--;
-        if (this.depth === 0) { const raw = this.cur; this.cur = ''; this.onObject(raw); }
-      }
-    }
-    if (this.depth > 0) this.onPartial?.(this.cur);
-  }
-}
-
-const cleanSay = s => String(s).replace(/[*_`#<>]/g, '').replace(/\s+/g, ' ').replace(/^[\s|]+|[\s|]+$/g, '').trim();
-// «|» в реплике — смысловая пауза: в голосе — тишина, в субтитрах и истории её нет.
-const PAUSE = /\s*\|\s*/g;
-const plainSay = s => s.replace(PAUSE, ' ').replace(/\s+/g, ' ').trim();
-const voiceSay = s => s.replace(PAUSE, ` <break time="${cfg.tts.pause ?? 0.5}s" /> `).trim();
+// Разбор потока модели (ObjectStream, SvgStream) и починка сценария (ScriptNormalizer) — в lib/.
 
 // ───────────────────────── диалог ─────────────────────────
 
@@ -376,11 +327,15 @@ function handleAsk(req, res, body) {
   res.flushHeaders?.();
 
   const { proc, wasWarm } = takeProc();
-  const job = { says: [], title: null, searched: false, firstText: 0, thinkMs: 0, done: false, aborted: false };
+  const job = { says: [], beats: [], title: null, searched: false, firstText: 0, thinkMs: 0, done: false, aborted: false, id: t0.toString(36), marks: {} };
+  const mark = k => { if (job.marks[k] == null) job.marks[k] = T(); };
+  const ttsAbort = new AbortController();
+  const norm = new ScriptNormalizer();
+  const preloaded = new Set();
   activeJob = job;
   let beatIndex = 0;
   let thinkFrom = 0;
-  const tts = [];        // по номеру кадра: { say, promise }
+  const tts = new Map(); // текст фразы → обещание озвучки (по тексту, а не по номеру: битая строка не сбивает очередь)
   const pending = [];
 
   const emit = o => { if (!job.aborted && !res.writableEnded) res.write(JSON.stringify({ ...o, t: T() }) + '\n'); };
@@ -410,6 +365,7 @@ function handleAsk(req, res, body) {
     clearTimeout(hedgeTimer);
     for (const p of [...procs]) drop(p);
     if (activeJob === job) activeJob = null;
+    if (job.aborted) ttsAbort.abort();                          // новый вопрос — недоговорённая озвучка не нужна
     remember();
     if (!res.writableEnded) res.end();
   };
@@ -418,46 +374,49 @@ function handleAsk(req, res, body) {
   const timer = setTimeout(() => fail('Модель не ответила за 90 секунд'), 90e3);
   res.on('close', () => { if (!job.done) { job.aborted = true; close(); } });
 
-  const startTts = (i, say) => {
-    if (tts[i]?.say === say) return tts[i].promise;
-    const prev = i > 0 ? job.says[i - 1] || '' : '';
+  const startTts = say => {
+    if (tts.has(say)) return tts.get(say);
+    const prev = job.says.at(-1) || '';
     const promise = EL
-      ? synth(voiceSay(say), prev).catch(e => ({ error: String(e.message || e) }))
+      ? synth(voiceSay(say, cfg.tts.pause ?? 0.5), prev, ttsAbort.signal).then(r => (mark('tts0'), r)).catch(e => ({ error: String(e.message || e) }))
       : Promise.resolve({ error: 'Ключ ElevenLabs не найден — показываю без голоса' });
-    tts[i] = { say, promise };
+    tts.set(say, promise);
     return promise;
+  };
+  // Готовый кадр: починка, отправка на страницу, озвучка.
+  const acceptBeat = (o, salvaged = false) => {
+    const b = norm.beat({ ...o, add: Array.isArray(o.add) ? o.add.map(inlineScene) : [] });
+    if (!b) return;
+    if (salvaged) norm.fixes.push({ i: norm.n - 1, msg: 'кадр спасён из битой строки' });
+    const i = beatIndex++;
+    mark('beat0');
+    job.says[i] = plainSay(b.say);
+    job.beats.push(b);
+    emit({ type: 'beat', i, ...b, say: plainSay(b.say) });
+    pending.push(startTts(b.say).then(r => {
+      if (r.error) emit({ type: 'audio', i, error: r.error });
+      else emit({ type: 'audio', i, b64: r.b64, words: r.words, dur: r.dur });
+    }));
   };
 
   const parser = new ObjectStream({
-    // Озвучку кадра запускаем, как только дописана реплика — не дожидаясь списка элементов.
+    // Озвучку кадра запускаем, как только дописана реплика, — не дожидаясь элементов слайда.
+    // И силуэты предметов начинаем грузить, как только модель назвала их словом.
     onPartial(buf) {
-      if (tts[beatIndex]) return;
-      // перед say могут стоять h, layout, clear — простые поля; элементы слайда идут после say
-      const m = /^\{(?:\s*"(?:h|layout|clear)"\s*:\s*(?:"(?:[^"\\]|\\.)*"|true|false)\s*,)*\s*"say"\s*:\s*("(?:[^"\\]|\\.)*")\s*[,}]/.exec(buf);
-      if (!m) return;
-      try { const say = cleanSay(JSON.parse(m[1])); if (say) startTts(beatIndex, say); } catch {}
+      const say = partialSay(buf);
+      if (say && cleanSay(say)) { mark('say0'); startTts(cleanSay(say)); }
+      for (const q of partialQueries(buf)) if (!preloaded.has(q)) { preloaded.add(q); emit({ type: 'preload', q }); }
+      for (const raw of partialNames(buf)) {
+        const q = raw.toLowerCase().replace(/[-_]+/g, ' ').trim();
+        if (q && !knownIcon(q) && !knownSolid(q) && !preloaded.has(q)) { preloaded.add(q); emit({ type: 'preload', q }); }
+      }
     },
     onObject(raw) {
-      let o;
-      try { o = JSON.parse(raw); } catch { return; }
-      if (typeof o.say === 'string' && cleanSay(o.say)) {
-        const i = beatIndex++;
-        const say = cleanSay(o.say);
-        job.says[i] = plainSay(say);
-        emit({
-          type: 'beat', i, say: plainSay(say),
-          h: typeof o.h === 'string' ? o.h.trim().slice(0, 28) : '',
-          layout: typeof o.layout === 'string' ? o.layout.trim().slice(0, 24) : undefined,   // раскладка слайда
-          add: Array.isArray(o.add) ? o.add.map(inlineScene) : [],
-          del: Array.isArray(o.del) ? o.del.map(String) : [],
-          clear: !!o.clear,
-          focus: Array.isArray(o.focus) ? o.focus.map(String) : null,
-        });
-        pending.push(startTts(i, say).then(r => {
-          if (r.error) emit({ type: 'audio', i, error: r.error });
-          else emit({ type: 'audio', i, b64: r.b64, words: r.words, dur: r.dur });
-        }));
-      } else if (typeof o.title === 'string' && o.title.trim()) {
+      const o = parseLoose(raw);
+      if (!o) { const s = salvageBeat(raw); if (s) acceptBeat(s, true); else log('строка от модели не разобрана:', raw.slice(0, 120)); return; }
+      if (typeof o.say === 'string' && cleanSay(o.say)) acceptBeat(o);
+      else if (typeof o.title === 'string' && o.title.trim()) {
+        mark('meta');
         job.title = o.title.trim().slice(0, 60);
         emit({ type: 'meta', title: job.title });
       } else if (Array.isArray(o.sources)) {
@@ -468,11 +427,14 @@ function handleAsk(req, res, body) {
         if (items.length) emit({ type: 'sources', items });
       }
     },
+    // недописанная строка (модель забыла кавычку или ответ оборвался) — спасаем, что можно
+    onBroken(raw) { const s = salvageBeat(raw); if (s) acceptBeat(s, true); },
   });
 
   const finish = async ev => {
     if (job.finishing || job.done) return;
     job.finishing = true;
+    parser.end();
     const bad = ev.is_error || (ev.subtype && ev.subtype !== 'success');
     if (beatIndex === 0) {
       const raw = String(ev.result || '').trim();
@@ -482,11 +444,20 @@ function handleAsk(req, res, body) {
     }
     await Promise.allSettled(pending);
     const u = ev.usage || {};
+    mark('done');
+    const check = validateScript(job.beats);
+    const timing = { ...job.marks, firstText: job.firstText };
     emit({
-      type: 'done', beats: beatIndex, searched: job.searched, firstText: job.firstText, thinkMs: job.thinkMs, warm: wasWarm,
-      backup: !!winner?.backup,
+      type: 'done', id: job.id, beats: beatIndex, searched: job.searched, firstText: job.firstText, thinkMs: job.thinkMs, warm: wasWarm,
+      backup: !!winner?.backup, timing, fixes: norm.fixes.length, issues: check.issues.map(x => x.kind),
       tokens: { in: (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0), out: u.output_tokens || 0 },
+      usage: { input: u.input_tokens || 0, cacheCreate: u.cache_creation_input_tokens || 0, cacheRead: u.cache_read_input_tokens || 0, out: u.output_tokens || 0 },
     });
+    writeMetric({ kind: 'ask', id: job.id, model: winner?.backup ? cfg.claude.fallbackModel : cfg.claude.model, backup: !!winner?.backup, searched: job.searched, warm: wasWarm,
+      timing, thinkMs: job.thinkMs, beats: check.beats, slides: check.slides, words: check.words, types: check.types,
+      fixes: norm.fixes.map(f => f.msg.replace(/«[^»]*»/g, '«…»')), issues: check.issues.map(x => x.kind), qLen: question.length,
+      tokens: { cacheRead: u.cache_read_input_tokens || 0, cacheCreate: u.cache_creation_input_tokens || 0, out: u.output_tokens || 0 } });
+    if (norm.fixes.length) log(`исправлено в сценарии: ${norm.fixes.map(f => `#${f.i + 1} ${f.msg}`).join('; ')}`);
     log(`готово: «${question.slice(0, 50)}» кадров=${beatIndex} первый текст=${job.firstText}мс всего=${T()}мс размышления=${job.thinkMs}мс поиск=${job.searched} прогрет=${wasWarm} запасная=${!!winner?.backup}`);
     close();
   };
@@ -544,11 +515,11 @@ function handleAsk(req, res, body) {
     };
   };
 
-  emit({ type: 'start', warm: wasWarm });
+  emit({ type: 'start', id: job.id, warm: wasWarm });
   if (proc.dead) return fail(`Claude CLI не запустился. ${proc.stderr.trim().slice(-300)}`);
   wire(proc);
   if (process.env.EXPLAIN_FORCE_BACKUP) { drop(proc); startBackup(); }   // отладка: отвечать только запасной моделью
-  else proc.send(buildPrompt(question, search));
+  else { proc.send(buildPrompt(question, search)); mark('sent'); }
 }
 
 // ───────────────────────── режим «покажи» ─────────────────────────
@@ -566,56 +537,7 @@ function parseScene(text) {
   } catch { return null; }
 }
 
-/**
- * Потоковый разбор SVG: каждый законченный элемент верхнего уровня (внутри корневого <svg>) отдаётся сразу.
- * onRoot(атрибуты корня) — когда пришёл открывающий тег; onPart(текст элемента) — по мере готовности.
- */
-class SvgStream {
-  constructor(onRoot, onPart) { this.buf = ''; this.i = 0; this.root = false; this.depth = 0; this.start = -1; this.onRoot = onRoot; this.onPart = onPart; }
-  feed(s) {
-    this.buf += s;
-    const b = this.buf;
-    if (!this.root) {
-      const r = b.indexOf('<svg', this.i);
-      if (r < 0) return;
-      const end = this.tagEnd(r);
-      if (end < 0) return;
-      this.root = true;
-      this.onRoot(b.slice(r, end + 1));
-      this.i = end + 1;
-    }
-    while (this.i < this.buf.length) {
-      const lt = this.buf.indexOf('<', this.i);
-      if (lt < 0) { this.i = this.buf.length; return; }
-      if (this.buf.startsWith('<!--', lt)) { const c = this.buf.indexOf('-->', lt); if (c < 0) return; this.i = c + 3; continue; }
-      const end = this.tagEnd(lt);
-      if (end < 0) return;                                  // тег ещё не дописан
-      const tag = this.buf.slice(lt, end + 1);
-      this.i = end + 1;
-      if (/^<\//.test(tag)) {                               // закрывающий
-        if (this.depth === 0) { this.done = true; return; }   // </svg>
-        this.depth--;
-        if (this.depth === 0 && this.start >= 0) { this.onPart(this.buf.slice(this.start, end + 1)); this.start = -1; }
-      } else if (/^<[?!]/.test(tag)) continue;
-      else {
-        if (this.depth === 0) this.start = lt;
-        if (/\/>$/.test(tag)) { if (this.depth === 0) { this.onPart(tag); this.start = -1; } }
-        else this.depth++;
-      }
-    }
-  }
-  /** Конец тега с учётом кавычек (в формулах может встретиться «>»). */
-  tagEnd(at) {
-    let q = null;
-    for (let k = at + 1; k < this.buf.length; k++) {
-      const c = this.buf[k];
-      if (q) { if (c === q) q = null; }
-      else if (c === '"' || c === "'") q = c;
-      else if (c === '>') return k;
-    }
-    return -1;
-  }
-}
+// Потоковый разбор SVG (SvgStream) — в lib/stream.mjs.
 
 /** Доработка неуверенной сценки в фоне: модель с поиском рисует точнее, результат заменяет запись в библиотеке. */
 let refining = false;
@@ -634,7 +556,7 @@ function refineScene(subject, query) {
       const a = text.indexOf('<svg'), b = text.lastIndexOf('</svg>');
       if (a >= 0 && b > a) {
         const svg = text.slice(a, b + 6), title = (/data-title=['"]([^'"]+)/.exec(svg) || [])[1] || subject;
-        saveScene(subject, { title, svg, refined: true });
+        library.save(subject, { title, svg, refined: true });
         log(`сценка доработана в фоне: «${subject}» поиск=${searched} за ${Date.now() - t0}мс`);
       }
       stop();
@@ -666,7 +588,7 @@ function handleShow(res, question, { subject, fresh }) {
   res.on('close', () => { if (!job.done) { job.aborted = true; close(); } });
 
   emit({ type: 'start', show: true });
-  const known = fresh ? null : findScene(subject);
+  const known = fresh ? null : library.find(subject);
   if (known) {
     emit({ type: 'meta', title: known.title || subject });
     emit({ type: 'scene', spec: { title: known.title || subject, ...(known.svg ? { svg: known.svg } : { parts: known.parts }) }, source: known.auto ? 'library-auto' : 'library' });
@@ -702,14 +624,14 @@ function handleShow(res, question, { subject, fresh }) {
         const spec = parseScene(text) || parseScene(ev.result);
         if (!spec) return fail(ev.is_error ? `Claude: ${String(ev.result || '').slice(0, 240)}` : 'Модель ответила не сценкой — попробуйте переформулировать');
         const title = String(spec.title || subject).slice(0, 60);
-        saveScene(subject, { ...spec, title });
+        library.save(subject, { ...spec, title });
         emit({ type: 'meta', title });
         emit({ type: 'scene', spec: { title, parts: spec.parts }, source: 'model' });
       } else {
         const a = text.indexOf('<svg'), b = text.lastIndexOf('</svg>');
         const svg = a >= 0 ? (b > a ? text.slice(a, b + 6) : text.slice(a) + '</svg>') : '';
         const title = (/data-title=['"]([^'"]+)/.exec(rootTag) || [])[1] || subject;
-        if (svg) saveScene(subject, { title, svg });
+        if (svg) library.save(subject, { title, svg }, svgs.done);
         const unsure = /data-unsure=['"]true/.test(rootTag), query = (/data-query=['"]([^'"]+)/.exec(rootTag) || [])[1];
         if (unsure) setTimeout(() => refineScene(subject, query), 300);
       }
@@ -752,16 +674,20 @@ function serveStatic(req, res, pathname) {
   if (!file.startsWith(PUBLIC + path.sep) && file !== PUBLIC) { res.writeHead(403).end(); return; }
   fs.readFile(file, (err, data) => {
     if (err) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }).end('Не найдено'); return; }
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream', 'Cache-Control': 'no-store' });
+    // страницу нельзя встроить в чужой сайт (кликджекинг)
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream', 'Cache-Control': 'no-store',
+      'Content-Security-Policy': "frame-ancestors 'none'", 'X-Frame-Options': 'DENY', 'X-Content-Type-Options': 'nosniff' });
     res.end(data);
   });
 }
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
+  const problem = requestProblem(req, PORT, { post: req.method !== 'GET' && req.method !== 'HEAD' });
+  if (problem) { log(`отклонён запрос ${req.method} ${url.pathname}: ${problem}`); return sendJson(res, 403, { error: problem }); }
   try {
     if (req.method === 'GET' && url.pathname === '/api/state') {
-      ensureWarm();
+      // GET без побочных действий: чужая страница может дёрнуть его картинкой. Прогрев — только защищённым POST /api/warm.
       return sendJson(res, 200, {
         claude: { found: !!CLAUDE_BIN, model: cfg.claude.model },
         tts: { enabled: !!EL, model: cfg.tts.model, voice: cfg.tts.voiceName || cfg.tts.voiceId },
@@ -777,6 +703,15 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/ask') return handleAsk(req, res, await readBody(req));
+    if (req.method === 'POST' && url.pathname === '/api/metrics') {
+      // замеры со страницы: когда началось движение и зазвучал голос, сколько ждали силуэты и т. п. — только числа
+      const b = await readBody(req);
+      const pick = {};
+      for (const [k, v] of Object.entries(b || {})) if (/^[a-z][a-zA-Z0-9]{0,30}$/.test(k) && (typeof v === 'number' || typeof v === 'boolean' || (typeof v === 'string' && v.length < 40))) pick[k] = v;
+      writeMetric({ kind: 'client', ...pick });
+      res.writeHead(204).end();
+      return;
+    }
     if (req.method === 'GET' || req.method === 'HEAD') return serveStatic(req, res, url.pathname);
     res.writeHead(405).end();
   } catch (e) {

@@ -175,7 +175,7 @@ export function compileExpr(src) {
   const tokens = s.match(/[a-z_][a-z0-9_]*|\d+\.?\d*(?:e[+-]?\d+)?|\.\d+|\*\*|[-+*/%(),]|\s+|./g) || [];
   for (const tk of tokens) {
     if (/^\s+$/.test(tk) || /^(\d|\.\d)/.test(tk) || ['**', '+', '-', '*', '/', '%', '(', ')', ','].includes(tk)) continue;
-    if (/^[a-z_]/.test(tk) && (tk in FN || tk in CONSTS || VARS.includes(tk))) continue;
+    if (/^[a-z_]/.test(tk) && (Object.hasOwn(FN, tk) || Object.hasOwn(CONSTS, tk) || VARS.includes(tk))) continue;   // только свои имена: «constructor», «__proto__» не пройдут
     return null;                                   // посторонний символ или имя — формулу не берём
   }
   try {

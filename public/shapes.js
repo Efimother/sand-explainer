@@ -8,6 +8,8 @@ import { makeRig } from './rigs.js';
 import { readyForm, rasterForm } from './forms.js';
 import { readyIcon, loadIconByWord } from './packs.js';
 import { prepareSvg, toPart } from './svgscene.js';
+import { LAYOUTS, layoutOf } from './layouts.js';
+export { LAYOUTS, layoutOf };
 
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const num = (v, d) => (Number.isFinite(+v) && v !== null && v !== '' ? +v : d);
@@ -797,29 +799,7 @@ const PLACED = ['levels', 'venn', 'pictogram', 'pic', 'icon', 'box', 'card', 'ci
 const CAPTIONED = ['pic', 'icon', 'circle', 'solid', 'param', 'swarm'];     // под ними подписи — сам объект чуть выше центра ячейки
 const _fv = new Float32Array(3);
 
-// Раскладки слайда: модель называет раскладку и место (slot), а где оно на экране — решаем здесь.
-// Сетка 4 колонки × 2 ряда; место = колонка, ряд, ширина в колонках, на оба ряда или нет.
-const L = (col, row, span = 1, tall = false) => ({ col, row, span, tall });
-const PROCESS = { 1: L(0, 0), 2: L(1, 0), 3: L(2, 0), 4: L(3, 0), d1: L(0, 1), d2: L(1, 1), d3: L(2, 1), d4: L(3, 1) };
-const COMPARE = { a: L(0, 0, 2), b: L(2, 0, 2), a1: L(0, 1, 2), b1: L(2, 1, 2) };
-export const LAYOUTS = {
-  process: PROCESS,                                                    // шаги слева направо, детали под ними
-  timeline: PROCESS,                                                   // вехи по времени
-  chain: { 1: L(0, 0), 2: L(1, 1), 3: L(2, 0), 4: L(3, 1), d1: L(0, 1), d2: L(1, 0), d3: L(2, 1), d4: L(3, 0) },   // причины зигзагом
-  cycle: { 1: L(1, 0, 2), 2: L(3, 1), 3: L(1, 1, 2), 4: L(0, 1), n1: L(0, 0), n2: L(3, 0) },                       // круговорот
-  compare: COMPARE,                                                    // две колонки
-  'before-after': { before: L(0, 0, 2), after: L(2, 0, 2), b1: L(0, 1, 2), a1: L(2, 1, 2) },
-  hero: { h: L(1, 0, 2, true), c1: L(0, 0), c2: L(3, 0), c3: L(0, 1), c4: L(3, 1) },                               // предмет и выноски
-  zoom: { whole: L(0, 0, 1, true), part: L(1, 0, 2, true), n1: L(3, 0), n2: L(3, 1) },                             // целое и деталь крупно
-  focus: { main: L(0, 0, 2, true), 1: L(2, 0, 2), 2: L(2, 1, 2) },                                                 // главный объект и две карточки
-  tree: { root: L(1, 0, 2), 1: L(0, 1), 2: L(1, 1), 3: L(2, 1), 4: L(3, 1), n1: L(0, 0), n2: L(3, 0) },           // иерархия
-  big: { main: L(0, 0, 4), 1: L(0, 1), 2: L(1, 1), 3: L(2, 1), 4: L(3, 1) },                                       // главная цифра или вывод
-};
-const LAYOUT_ALIASES = {
-  // модель иногда называет раскладкой сам элемент — такие крупные элементы идут на всю ширину
-  venn: 'big', pyramid: 'big', funnel: 'big', levels: 'big', pictogram: 'big', bars: 'big', chart: 'big', graph: 'big', stats: 'big',
-  hub: 'hero', spokes: 'hero', steps: 'process', history: 'timeline', versus: 'compare', vs: 'compare', anatomy: 'hero', parts: 'hero', causes: 'chain', loop: 'cycle', hierarchy: 'tree', number: 'big', stat: 'big', beforeafter: 'before-after' };
-export const layoutOf = name => { const n = String(name || '').toLowerCase().trim(); return LAYOUTS[n] ? n : LAYOUT_ALIASES[n] || null; };
+// Раскладки слайда (LAYOUTS, layoutOf) — в общем модуле layouts.js: им пользуется и сервер.
 
 /** Какую ячейку и какой размер просит элемент. layout — раскладка текущего слайда. */
 function wantCell(el, type, layout = null) {
@@ -937,7 +917,12 @@ export class Scene {
     for (const r of this.grid) for (let c = 0; c < COLS; c++) if (r[c] === id) r[c] = null;
     if (this.placedType.has(id)) { this.placed = this.placed.filter(x => x !== id); this.placedType.delete(id); }
     const parts = this.groups.get(id);
-    if (parts) { this.groups.delete(id); parts.forEach(p => this.remove(p, style)); return; }
+    if (parts) {
+      this.groups.delete(id);
+      parts.forEach(p => this.remove(p, style, true));          // части — тихо, песок раздаётся один раз в конце
+      if (!quiet) this.engine._rebalance();
+      return;
+    }
     const rec = this.els.get(id);
     if (!rec) return;
     this.els.delete(id);
@@ -1432,10 +1417,12 @@ export class Scene {
     const fresh = new Set(raw.map(e => String(e.id))), refs = new Set();
     for (const e of raw.filter(isLink)) for (const end of [e.from, e.to]) { const id = baseId(end); if (id) refs.add(id); }
     const onScreen = id => this.els.has(id) || this.groups.has(id);
-    let newSlide = !!beat.clear && this.els.size > 0;
+    // «новый слайд» без единого объекта оставил бы пустой экран — тогда это продолжение текущего
+    const hasObjects = raw.some(e => !isLink(e));
+    let newSlide = !!beat.clear && this.els.size > 0 && hasObjects;
     // Раскладка: задаётся в первом кадре слайда; другая раскладка — значит, новый слайд.
     const lname = beat.layout ? layoutOf(beat.layout) : undefined;
-    if (lname !== undefined && this.els.size && lname !== this.layoutName) newSlide = true;
+    if (lname !== undefined && this.els.size && lname !== this.layoutName && hasObjects) newSlide = true;
     if (lname !== undefined && !this.els.size) { this.layout = lname ? LAYOUTS[lname] : null; this.layoutName = lname; }
     // Поток или стрелка ведёт к объекту, которого на экране нет (остался на прошлом слайде), — возвращаем его.
     const carry = () => { for (const id of refs) if (!fresh.has(id) && (newSlide || !onScreen(id)) && this.specs.has(id)) { raw.unshift(this.specs.get(id)); fresh.add(id); } };

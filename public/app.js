@@ -14,6 +14,7 @@ const preloadBeat = b => Promise.all([...beatPics(b).map(e => (e.q ? loadIconByW
 const formsPending = b => beatPics(b).some(e => (e.q ? iconLoading(e.q) : isLoading(emojiOf(e)))) || beatDrawings(b).some(e => !scene.sceneReady(e));
 
 const $ = id => document.getElementById(id);
+const post = (url, body = {}, opts = {}) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), ...opts });
 const stageEl = $('stage'), statusEl = $('status'), subsEl = $('subs'), railEl = $('rail'), labelsEl = $('labels');
 const crumbsEl = $('crumbs'), timingEl = $('timing'), sourcesEl = $('sources');
 const form = $('askForm'), input = $('q');
@@ -44,7 +45,16 @@ const S = {
   ctrl: null,        // AbortController текущего запроса
   askedAt: 0,
   firstFrame: 0,
+  marks: {},         // замеры текущего ответа: move, voice, formsWait… (мс от вопроса)
+  jobId: null,
 };
+const markOnce = k => { if (S.marks[k] == null && S.askedAt) S.marks[k] = Math.round(performance.now() - S.askedAt); };
+function sendMetrics(extra = {}) {
+  if (!S.jobId || S.marks.sent) return;
+  S.marks.sent = true;
+  const { sent, ...m } = S.marks;
+  post('/api/metrics', { id: S.jobId, ...m, ...extra }).catch(() => {});
+}
 
 // ───────── мелкие части интерфейса ─────────
 
@@ -100,12 +110,40 @@ function renderSources(items) {
 // ───────── проигрыватель ─────────
 
 class Player {
-  constructor() { this.gen = 0; this.reset(); }
+  constructor() { this.gen = 0; this.holds = new Set(); this.reset(); }
+
+  /** Отложенное действие проигрывателя — одно на всех; его можно поставить на паузу и продолжить. */
+  later(fn, ms) {
+    clearTimeout(this.timer);
+    this.timerFn = fn; this.timerDue = performance.now() + ms;
+    this.timer = setTimeout(() => { this.timerFn = null; fn(); }, ms);
+  }
+
+  /** Пауза: голос и таймеры замирают (reason — кто попросил: скрытая вкладка, кнопка). */
+  pause(reason = 'user') {
+    const was = this.holds.size > 0;
+    this.holds.add(reason);
+    if (was) return;
+    this.pausedAt = performance.now();
+    const act = this.active;
+    if (act?.el && !act.el.paused) { act.el.pause(); act.resumeAudio = true; }
+    if (this.timerFn) { clearTimeout(this.timer); this.timerLeft = Math.max(0, this.timerDue - this.pausedAt); }
+  }
+  resume(reason = 'user') {
+    if (!this.holds.delete(reason) || this.holds.size) return;
+    const act = this.active, dt = performance.now() - (this.pausedAt || performance.now());
+    if (act) act.started += dt;                                  // субтитры по таймеру не убегают вперёд
+    if (act?.resumeAudio) { act.resumeAudio = false; act.el.play().catch(() => {}); }
+    if (this.timerFn) { const fn = this.timerFn; this.later(fn, this.timerLeft || 0); }
+    this.pump();
+  }
+  get paused() { return this.holds.size > 0; }
 
   reset() {
     this.gen++;
     this.stopAudio();
     clearTimeout(this.timer);
+    this.timerFn = null;
     this.beats = [];      // кадры сценария
     this.audio = [];      // по номеру кадра: { el, words, dur } | { failed: true }
     this.cur = -1;        // последний доигранный кадр
@@ -158,14 +196,18 @@ class Player {
 
   // Запускает следующий кадр, как только готовы и он сам, и его озвучка.
   pump() {
-    if (this.active || this.finished || this.waiting) return;
+    if (this.active || this.finished || this.waiting || this.paused) return;
     const n = this.cur + 1;
-    const b = this.beats[n], a = this.audio[n];
+    const b = this.beats[n];
+    // поток закончился, а звука для кадра нет (сбой озвучки или обрыв ответа) — показываем с субтитрами по таймеру
+    if (b && !this.audio[n] && this.streamDone) this.audio[n] = { failed: true };
+    const a = this.audio[n];
     if (b && a) {
       if (!b._formsWaited && formsPending(b)) {
         b._formsWaited = true; this.waiting = true;
-        const gen = this.gen;
-        Promise.race([preloadBeat(b), new Promise(r => setTimeout(r, 600))]).then(() => { if (gen === this.gen) { this.waiting = false; this.pump(); } });
+        const gen = this.gen, t0 = performance.now();
+        const go = () => { if (gen === this.gen) { S.marks.formsWait = (S.marks.formsWait || 0) + Math.round(performance.now() - t0); this.waiting = false; this.pump(); } };
+        Promise.race([preloadBeat(b), new Promise(r => setTimeout(r, 600))]).then(go, go);
         return;
       }
       return this.play(n);
@@ -192,6 +234,7 @@ class Player {
       engine.setThinking(false);
       hideStatus();
       S.firstFrame = performance.now() - S.askedAt;
+      markOnce('move');
       renderTiming();
       railEl.classList.add('show');
     }
@@ -203,7 +246,7 @@ class Player {
     subsEl.classList.add('show');
 
     const end = () => { if (gen === this.gen && this.active === act) this.endBeat(act); };
-    const timed = () => { act.el = null; act.started = performance.now(); this.timer = setTimeout(end, dur * 1000 + 150); };
+    const timed = () => { act.el = null; act.started = performance.now(); if (n === 0) { markOnce('voice'); S.marks.timed = true; } this.later(end, dur * 1000 + 150); };
     act.started = performance.now() + lead * 1000;
     const voice = () => {
       if (gen !== this.gen || this.active !== act) return;
@@ -212,12 +255,13 @@ class Player {
         act.el.currentTime = 0;
         act.el.onended = end;
         act.el.onerror = () => { if (gen === this.gen && this.active === act) timed(); };
+        if (n === 0) act.el.onplaying = () => markOnce('voice');
         act.el.play().catch(() => { if (gen === this.gen && this.active === act) timed(); });  // звук заблокирован — идём по таймеру
       } else {
         timed();
       }
     };
-    if (lead > 0.02) this.timer = setTimeout(voice, lead * 1000); else voice();
+    if (lead > 0.02) this.later(voice, lead * 1000); else voice();
   }
 
   endBeat(act) {
@@ -225,14 +269,15 @@ class Player {
     this.markRail(act.n + 1, 0);
     this.cur = act.n;
     this.active = null;
-    this.timer = setTimeout(() => this.pump(), 180);
+    this.later(() => this.pump(), 180);
   }
 
   finish() {
     this.finished = true;
     btnReplay.hidden = false;
     scene.overview();    // в конце камера отъезжает на общий план, схема светится ровно — её можно спокойно рассмотреть
-    this.timer = setTimeout(() => { if (this.finished) subsEl.classList.remove('show'); }, 2600);
+    sendMetrics({ beats: this.beats.length });
+    this.later(() => { if (this.finished) subsEl.classList.remove('show'); }, 2600);
   }
 
   replay() {
@@ -278,7 +323,12 @@ function syncCamera() {
   spaceEl.style.setProperty('--persp', engine.camD.toFixed(2) + 'cqw');
   spaceEl.style.setProperty('--zoom', C.zoom.toFixed(4));
 }
-(function loop() { player.tick(); syncCamera(); scene.sync(); requestAnimationFrame(loop); })();
+let loopErr = 0;
+(function loop() {
+  try { player.tick(); syncCamera(); scene.sync(); }
+  catch (err) { if (loopErr++ < 3) console.error('сбой в кадре интерфейса', err); }
+  requestAnimationFrame(loop);
+})();
 
 // ───────── запрос ─────────
 
@@ -293,6 +343,7 @@ async function ask(question) {
   showStatus(S.search === 'on' ? 'Ищу в сети' : 'Думаю', { dots: true });
   S.askedAt = performance.now();
   S.firstFrame = 0;
+  S.marks = {}; S.jobId = null;
   renderTiming();
   renderSources(null);
 
@@ -306,7 +357,8 @@ async function ask(question) {
         if (ev.stage === 'searching') { engine.setThinking(true, 'search'); showStatus('Ищу в сети', { dots: true, query: ev.query || '' }); }
         else if (ev.stage === 'writing') { engine.setThinking(true, 'think'); showStatus(S.showing ? 'Придумываю сценку' : 'Собираю ответ', { dots: true }); }
         break;
-      case 'start': S.showing = !!ev.show; break;
+      case 'start': S.showing = !!ev.show; S.jobId = ev.id || null; break;
+      case 'preload': loadIconByWord(ev.q); break;            // модель только назвала предмет — силуэт уже грузится
       case 'meta':
         S.crumbs.push(ev.title); renderCrumbs();
         break;
@@ -342,6 +394,7 @@ async function ask(question) {
         break;
       case 'error':
         if (!gotBeat) { engine.setThinking(false); showStatus(ev.message, { error: true }); }
+        else { showStatus('Ответ оборвался: ' + ev.message, { error: true }); setTimeout(hideStatus, 6000); }
         player.onStreamDone();
         break;
     }
@@ -395,7 +448,7 @@ btnNew.addEventListener('click', async () => {
   hideStatus();
   S.crumbs = []; renderCrumbs();
   S.firstFrame = 0; renderTiming(); renderSources(null);
-  try { await fetch('/api/reset', { method: 'POST' }); } catch {}
+  try { await post('/api/reset'); } catch {}
   input.focus();
 });
 
@@ -432,11 +485,15 @@ let lastWarm = 0;
 function warm() {
   if (Date.now() - lastWarm < 20000) return;
   lastWarm = Date.now();
-  fetch('/api/warm', { method: 'POST' }).catch(() => {});
+  post('/api/warm').catch(() => {});
 }
 input.addEventListener('focus', warm);
 input.addEventListener('input', warm);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) warm(); });
+if (document.hidden) player.pause('hidden');                 // страница открылась уже скрытой — события смены видимости не будет
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) player.pause('hidden');
+  else { player.resume('hidden'); warm(); }
+});
 
 document.addEventListener('keydown', e => {
   if (e.key === '/' && document.activeElement !== input) { e.preventDefault(); input.focus(); }
@@ -444,6 +501,7 @@ document.addEventListener('keydown', e => {
 
 renderSearch(); renderMute(); renderCrumbs();
 
+warm();                                                       // страница открылась — модель прогревается (защищённым запросом)
 fetch('/api/state').then(r => r.json()).then(st => {
   S.crumbs = (st.history || []).map(h => h.title);
   renderCrumbs();

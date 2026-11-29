@@ -248,6 +248,7 @@ function dog(action, k) {
 }
 
 const RIGS = { human, bird, car, dog };
+export const RIG_NAMES = Object.keys(RIGS);
 export const RIG_ALIASES = {
   person: 'human', man: 'human', walker: 'human', people: 'human', runner: 'human', auto: 'car', vehicle: 'car', plane: 'bird',
   quadruped: 'dog', puppy: 'dog', wolf: 'dog', fox: 'dog', cat: 'dog', horse: 'dog', deer: 'dog', cow: 'dog',

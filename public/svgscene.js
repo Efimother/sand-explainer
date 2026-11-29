@@ -119,7 +119,8 @@ async function rasterize(fragment, defs) {
     await img.decode();
     g.drawImage(img, 0, 0, W, H);
   } catch { return null; } finally { URL.revokeObjectURL(url); }
-  const d = g.getImageData(0, 0, W, H).data;
+  let d;
+  try { d = g.getImageData(0, 0, W, H).data; } catch { return null; }
   const A = (x, y) => (x < 0 || y < 0 || x >= W || y >= H ? 0 : d[(y * W + x) * 4 + 3]);
   const line = [], fill = [];
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;

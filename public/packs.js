@@ -29,10 +29,13 @@ const forms = new Map();      // id → { line, fill } | null
 const byWord = new Map();     // ключ запроса → { id, form }
 const pending = new Map();
 const keyOf = (q, packs) => packs.join(',') + '|' + words(q).join(' ');
+// кеши ограничены: за долгую работу страницы не копятся тысячи силуэтов
+const remember = (map, key, val, max = 300) => { map.set(key, val); if (map.size > max) map.delete(map.keys().next().value); };
 
 async function search(w, packs) {
   const r = await fetch(`${API}/search?query=${encodeURIComponent(w.join(' '))}&prefixes=${packs.join(',')}&limit=200`, { signal: AbortSignal.timeout(4000) });
-  const j = r.ok ? await r.json() : { icons: [] };
+  if (!r.ok) throw new Error('поиск иконок: ' + r.status);            // сбой сервера — не «иконки нет»: попробуем снова в другой раз
+  const j = await r.json();
   let best = null, bestScore = 0;
   for (const id of j.icons || []) {
     const [p, n] = id.split(':');
@@ -50,7 +53,7 @@ export async function findIcon(q, packs = ICON_PACKS) {
   if (ids.has(key)) return ids.get(key);
   let id = await search(w, packs);
   if (!id && w.length > 1) id = await search([w[w.length - 1]], packs);   // «milk bucket» → «bucket»
-  ids.set(key, id);
+  remember(ids, key, id);
   return id;
 }
 
@@ -88,8 +91,9 @@ export async function iconForm(id) {
   if (forms.has(id)) return forms.get(id);
   const [p, n] = id.split(':');
   const r = await fetch(`${API}/${p}/${n}.svg`, { signal: AbortSignal.timeout(4000) });
+  if (!r.ok && r.status !== 404) throw new Error('иконка: ' + r.status);
   const f = r.ok ? await silhouette(await r.text()) : null;
-  forms.set(id, f);
+  remember(forms, id, f);
   return f;
 }
 
@@ -99,7 +103,7 @@ export function loadIconByWord(q, packs = ICON_PACKS) {
   if (byWord.has(key)) return Promise.resolve(byWord.get(key));
   if (pending.has(key)) return pending.get(key);
   const p = findIcon(q, packs)
-    .then(async id => { const res = { id, form: await iconForm(id) }; byWord.set(key, res); return res; })
+    .then(async id => { const res = { id, form: await iconForm(id) }; remember(byWord, key, res); return res; })
     .catch(() => null)
     .finally(() => pending.delete(key));
   pending.set(key, p);
