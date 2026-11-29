@@ -1,7 +1,7 @@
 // Разбор потока модели: кадры по мере прихода, спасение битых строк, SVG по частям.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ObjectStream, SvgStream, repairJson, parseLoose, salvageBeat, partialSay, partialQueries } from '../lib/stream.mjs';
+import { ObjectStream, SvgStream, repairJson, parseLoose, salvageBeat, partialSay, partialQueries, partialBeat } from '../lib/stream.mjs';
 
 const collect = (text, step = 7) => {
   const objs = [], broken = [];
@@ -66,4 +66,16 @@ test('SvgStream отдаёт части верхнего уровня при л�
   const cut = new SvgStream(() => {}, () => {});
   cut.feed("<svg><path d='M0 0'/><g>");
   assert.equal(cut.done, false);
+});
+
+test('недописанный первый кадр: поля до add и уже закрытые элементы', () => {
+  const line = '{"h":"Имени мало","layout":"process","say":"Ты вводишь имя сайта.","focus":["pc"],"add":[{"id":"pc","t":"icon","name":"laptop","slot":"1"},{"id":"a1","t":"arrow","from":"pc","to":"res"},{"id":"res","t":"ic';
+  const p = partialBeat(line);
+  assert.equal(p.fields.say, 'Ты вводишь имя сайта.');
+  assert.equal(p.fields.layout, 'process');
+  assert.deepEqual(p.fields.focus, ['pc']);
+  assert.deepEqual(p.elements.map(e => e.id), ['pc', 'a1']);          // третий ещё не закрыт
+  assert.equal(partialBeat('{"h":"x","say":"Недописанная фра').fields.say, undefined);
+  // say после focus — фраза всё равно ловится заранее (для ранней озвучки)
+  assert.equal(partialSay('{"h":"x","layout":"big","focus":["t"],"say":"Готово.","add":['), 'Готово.');
 });

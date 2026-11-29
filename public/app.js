@@ -107,6 +107,28 @@ function renderTiming(extra = '') {
   timingEl.append(b, '   ', extra);
 }
 
+// Под ответом — что дальше: три постоянных хода и вопросы, которые модель предложила последней строкой.
+const nextEl = $('next');
+const NEXT_FIXED = [
+  ['Проще', 'Объясни то же самое проще — через бытовой пример'],
+  ['Глубже', 'Глубже: что происходит внутри, на уровень подробнее'],
+  ['Пример', 'Покажи это на конкретном примере с числами'],
+];
+function renderNext(items) {
+  nextEl.textContent = '';
+  nextEl.hidden = items === null;
+  if (items === null) return;
+  const add = (label, q, extra) => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'chip' + (extra ? ' q' : ''); b.textContent = label; b.title = q;
+    b.addEventListener('click', () => { renderNext(null); ask(q); });
+    nextEl.append(b);
+  };
+  for (const [label, q] of NEXT_FIXED) add(label, q);
+  for (const q of items || []) add(q, q, true);
+  nextEl.hidden = false;
+}
+
 function renderSources(items) {
   sourcesEl.textContent = '';
   if (!items?.length) return;
@@ -165,6 +187,7 @@ class Player {
     this.streamDone = false;
     this.finished = false;
     this.waiting = false;
+    this.waitShown = false;
     subsEl.classList.remove('show');
     railEl.classList.remove('show');
     railEl.textContent = '';
@@ -189,6 +212,15 @@ class Player {
   }
 
   onStreamDone() { this.streamDone = true; this.pump(); }
+
+  // Первый слайд приходит частями: элементы, дописанные моделью к уже пришедшему кадру.
+  onAdd(ev) {
+    const b = this.beats[ev.i];
+    if (!b || !Array.isArray(ev.add) || !ev.add.length) return;
+    b.add = [...(b.add || []), ...ev.add];
+    preloadBeat({ add: ev.add });
+    if (this.cur >= ev.i || this.active?.n === ev.i) scene.addLate(ev.add);   // кадр уже на экране — собираем сразу
+  }
 
   // Оглавление сверху: название каждого шага и полоска хода под ним.
   renderRail() {
@@ -225,6 +257,8 @@ class Player {
       return this.play(n);
     }
     if (this.streamDone && n >= this.beats.length && n > 0) this.finish();
+    // вводный слайд договорён, а продолжение с поиском ещё пишется — говорим, чего ждём
+    else if (S.twoStage && n > 0 && !this.streamDone && !this.waitShown) { this.waitShown = true; showStatus('Ищу свежие данные', { dots: true }); }
   }
 
   play(n) {
@@ -241,6 +275,7 @@ class Player {
     const act = { n, el: au?.el || null, words, dur, started: performance.now(), spans: [], pendingAudio: !au };
     let lead = 0;
     this.active = act;
+    if (this.waitShown) { this.waitShown = false; hideStatus(); }
 
     if (n === 0) {
       engine.setThinking(false);
@@ -300,6 +335,7 @@ class Player {
   finish() {
     this.finished = true;
     btnReplay.hidden = false;
+    renderNext(S.next || []);
     scene.overview();    // в конце камера отъезжает на общий план, схема светится ровно — её можно спокойно рассмотреть
     sendMetrics({ beats: this.beats.length });
     this.later(() => { if (this.finished) subsEl.classList.remove('show'); }, 2600);
@@ -369,6 +405,8 @@ async function ask(question) {
   S.askedAt = performance.now();
   S.firstFrame = 0;
   S.marks = {}; S.jobId = null;
+  S.next = null; renderNext(null);
+  S.twoStage = false; player.resume('countdown');                 // прерванный отсчёт не должен держать новый ответ
   renderTiming();
   renderSources(null);
 
@@ -378,11 +416,19 @@ async function ask(question) {
     if (ev.type !== 'audio' || !ev.error) S.events.push(ev);
     switch (ev.type) {
       case 'status':
-        if (gotBeat) break;
+        if (gotBeat || S.twoStage) break;                       // во время отсчёта и показа поиск идёт молча
         if (ev.stage === 'searching') { engine.setThinking(true, 'search'); showStatus('Ищу в сети', { dots: true, query: ev.query || '' }); }
         else if (ev.stage === 'writing') { engine.setThinking(true, 'think'); showStatus(S.showing ? 'Придумываю сценку' : 'Собираю ответ', { dots: true }); }
         break;
       case 'start': S.showing = !!ev.show; S.jobId = ev.id || null; break;
+      case 'countdown':
+        // ответ с поиском: песок отсчитывает 3-2-1, пока пишется вводный слайд, и показ ждёт конца отсчёта
+        S.twoStage = true;
+        engine.setThinking(false); markOnce('move');
+        showStatus('Ищу свежие данные', { dots: true });
+        player.pause('countdown');
+        scene.countdown(ev.n || 3, 1, () => { if (S.ctrl === ctrl) hideStatus(); player.resume('countdown'); });
+        break;
       case 'preload': loadIconByWord(ev.q); break;            // модель только назвала предмет — силуэт уже грузится
       case 'meta':
         S.crumbs.push(ev.title); renderCrumbs();
@@ -390,6 +436,8 @@ async function ask(question) {
         if (!S.showing) { engine.setThinking(false); scene.beginAnswer(); markOnce('move'); }
         break;
       case 'beat': gotBeat = true; player.onBeat(ev); break;
+      case 'add': player.onAdd(ev); break;
+      case 'next': S.next = ev.items; break;
       case 'scene-start':
         // сценка приходит по частям: шар взлетает стаей, каждая готовая часть рисунка сразу собирается из песка
         gotBeat = true;

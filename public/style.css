@@ -307,6 +307,19 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .subs span { color: var(--faint); transition: color 0.16s linear; }
 .subs span.on { color: var(--text); }
 
+/* ───────── что дальше: продолжения под ответом ───────── */
+.next {
+  width: min(100%, 860px);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 8px;
+}
+.next[hidden] { display: none; }
+.next .chip { background: var(--panel); }
+.next .chip.q { color: var(--text); white-space: normal; text-align: left; max-width: 100%; }
+
 /* ───────── строка вопроса ───────── */
 
 .ask {

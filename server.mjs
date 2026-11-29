@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { ObjectStream, SvgStream, parseLoose, salvageBeat, partialSay, partialQueries, partialNames } from './lib/stream.mjs';
+import { ObjectStream, SvgStream, parseLoose, salvageBeat, partialSay, partialQueries, partialNames, partialBeat } from './lib/stream.mjs';
 import { ScriptNormalizer, cleanSay, plainSay, voiceSay, knownIcon, knownSolid } from './lib/normalize.mjs';
 import { createLibrary, normKey } from './lib/library.mjs';
 import { requestProblem } from './lib/guard.mjs';
@@ -109,6 +109,7 @@ function cleanEnv() {
     if (/^(CLAUDE_CODE_|CLAUDECODE$|CLAUDE_AGENT_SDK_|ANTHROPIC_|CLAUDE_PID$|CLAUDE_PREVIEW)/.test(k)) delete env[k];
   }
   env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';   // без автообновления, телеметрии и прочего фонового трафика
+  env.CLAUDE_CODE_MAX_WEB_SEARCHES_PER_SESSION = '2';  // результаты поиска — входные токены и в лимите подписки: не больше двух запросов
   return env;
 }
 
@@ -139,7 +140,8 @@ class ClaudeProc {
     } else {
       args.push('--model', cfg.claude.model, '--effort', cfg.claude.effort || 'low', '--tools', 'WebSearch', '--allowedTools', 'WebSearch');
     }
-    args.push('--system-prompt-file', promptFile(show ? showPrompt() : systemPrompt()));
+    this.promptPath = promptFile(show ? showPrompt() : systemPrompt());
+    args.push('--system-prompt-file', this.promptPath);
     this.child = spawn(CLAUDE_BIN, args, { cwd: CLAUDE_CWD, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     let buf = '';
     this.child.stdout.setEncoding('utf8');
@@ -225,12 +227,15 @@ function ensureWarmBackup() {
   if (!warmBackup) { const p = new ClaudeProc({ backup: true }); p.onExit = () => { if (warmBackup === p) warmBackup = null; }; warmBackup = p; }
 }
 function takeBackupProc() {
+  if (warmBackup && warmBackup.promptPath !== promptFile(systemPrompt())) { warmBackup.kill(); warmBackup = null; }   // инструкция устарела
   ensureWarmBackup();
   const p = warmBackup;
   warmBackup = null;
   return p;
 }
 function takeProc() {
+  // prompt.md поменяли, пока процесс ждал, — он знает старую инструкцию: заменяем (это стоит прогрева, зато ответ по новой)
+  if (warm && !warm.dead && warm.promptPath !== promptFile(systemPrompt())) { log('инструкция изменилась — прогретый процесс заменён'); warm.kill(); warm = null; }
   const wasWarm = !!(warm && !warm.dead && Date.now() - warm.born > 400);
   if (warm && (warm.dead || Date.now() - warm.born > WARM_MAX_AGE)) { warm.kill(); warm = null; }
   if (!warm) { const p = new ClaudeProc(); p.onExit = () => { if (warm === p) warm = null; }; warm = p; }
@@ -334,10 +339,15 @@ let history = [];      // [{ q, title, says: [] }]
 let activeJob = null;
 
 const FRESH = /(сегодня|сейчас|вчера|на этой неделе|в этом году|новост|последн|свеж|актуальн|текущ|курс |цен[аыу]|стоит сколько|сколько стоит|прогноз|погод|20(2[6-9]|3\d)|вышел|вышла|релиз|верси[яи] \d|news|latest|price|today)/i;
-function buildPrompt(question, search) {
+// Ответ с поиском — в две части: вводная (сразу, из того, что модель знает сама) и продолжение по найденному.
+const STAGE_NOTE = {
+  intro: '[Вводная часть. Пока ищутся свежие данные, расскажи один вводный слайд: 2–3 кадра — что это и почему важно, из того, что знаешь сам. Свежих фактов, дат, цен, версий и чисел, которые могли устареть, не называй. Строку next не пиши.]\n',
+  cont: '[Продолжение. Зрителю уже показан вводный слайд общими словами. Строку плана не пиши. Начни сразу с найденного — новый слайд с layout: свежие факты, числа, даты из поиска, 3–4 кадра. Затем sources и next.]\n',
+};
+function buildPrompt(question, search, stage = null) {
   if (search === 'auto' && !FRESH.test(question)) search = 'off';
   const mode = { auto: 'авто', on: 'всегда', off: 'нет' }[search] || 'авто';
-  let p = `[поиск: ${mode}]\n`;
+  let p = `[поиск: ${mode}]\n` + (STAGE_NOTE[stage] || '');
   const past = history.slice(-6);
   if (past.length) {
     p += '[Ранее в диалоге]\n';
@@ -366,6 +376,10 @@ function handleAsk(req, res, body) {
   res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
   res.flushHeaders?.();
 
+  // Нужен поиск в сети — ответ в две части: пока зритель смотрит отсчёт 3-2-1 и вводный слайд (его пишет
+  // прогретая модель без поиска), вторая модель ищет и пишет продолжение по найденному.
+  const twoStage = (search === 'on' || (search === 'auto' && FRESH.test(question))) && cfg.claude.searchIntro !== false;
+  const searchA = twoStage ? 'off' : search, stageA = twoStage ? 'intro' : null;
   const { proc, wasWarm } = takeProc();
   const job = { says: [], beats: [], title: null, searched: false, firstText: 0, thinkMs: 0, done: false, aborted: false, id: t0.toString(36), marks: {} };
   const mark = k => { if (job.marks[k] == null) job.marks[k] = T(); };
@@ -404,6 +418,7 @@ function handleAsk(req, res, body) {
     clearTimeout(timer);
     clearTimeout(hedgeTimer);
     for (const p of [...procs]) drop(p);
+    if (B) { clearTimeout(B.timer); B.proc.onEvent = null; B.proc.onExit = null; B.proc.kill(); }
     if (activeJob === job) activeJob = null;
     if (job.aborted) ttsAbort.abort();                          // новый вопрос — недоговорённая озвучка не нужна
     remember();
@@ -423,9 +438,9 @@ function handleAsk(req, res, body) {
     tts.set(say, promise);
     return promise;
   };
-  // Готовый кадр: починка, отправка на страницу, озвучка.
-  const acceptBeat = (o, salvaged = false) => {
-    const b = norm.beat({ ...o, add: Array.isArray(o.add) ? o.add.map(inlineScene) : [] });
+  // Готовый кадр: починка, отправка на страницу, озвучка. partial — первый кадр, у которого пришла только часть элементов.
+  const acceptBeat = (o, salvaged = false, partial = false) => {
+    const b = norm.beat({ ...o, add: Array.isArray(o.add) ? o.add.map(inlineScene) : [] }, { partial });
     if (!b) return;
     if (salvaged) norm.fixes.push({ i: norm.n - 1, msg: 'кадр спасён из битой строки' });
     const i = beatIndex++;
@@ -440,10 +455,47 @@ function handleAsk(req, res, body) {
     }));
   };
 
+  // Первый слайд — по мере прихода: кадр уходит на страницу, как только есть фраза и первый объект,
+  // остальные элементы досылаются по одному (событие add). Стрелка ждёт, пока придут оба её конца.
+  const isLinkEl = e => ['arrow', 'line', 'flow'].includes(String(e?.t ?? e?.type ?? '').toLowerCase());
+  const linkEnds = e => [e.from, e.to].map(v => (typeof v === 'string' || typeof v === 'number' ? String(v).split('.')[0] : null)).filter(Boolean);
+  const early = { on: false, done: false, sent: 0, held: [] };
+  const sendLate = (list, final = false) => {
+    const out = [];
+    for (const e of norm.late(list.map(inlineScene), 0)) (isLinkEl(e) ? early.held : out).push(e);
+    early.held = early.held.filter(l => (final || linkEnds(l).every(id => norm.has(id) || out.some(o => String(o.id) === id))) ? (out.push(l), false) : true);
+    if (!out.length) return;
+    job.beats[0]?.add.push(...out);
+    emit({ type: 'add', i: 0, add: out });
+  };
+  const earlyPartial = buf => {
+    const p = partialBeat(buf);
+    if (!early.on) {
+      const objs = p.elements.filter(e => !isLinkEl(e));
+      if (!p.fields.say || !cleanSay(p.fields.say) || !objs.length) return;
+      const ids = new Set(objs.map(e => String(e.id)));
+      const ready = p.elements.filter(e => !isLinkEl(e) || linkEnds(e).every(id => ids.has(id)));
+      early.held = p.elements.filter(e => !ready.includes(e));
+      early.on = true; early.sent = p.elements.length;
+      mark('early');
+      acceptBeat({ ...p.fields, add: ready }, false, true);
+      early.held = norm.late(early.held.map(inlineScene), 0);
+    } else if (p.elements.length > early.sent) {
+      const fresh = p.elements.slice(early.sent);
+      early.sent = p.elements.length;
+      sendLate(fresh);
+    }
+  };
+  const earlyFinish = o => {
+    early.done = true;
+    sendLate(Array.isArray(o?.add) ? o.add.slice(early.sent) : [], true);
+  };
+
   const parser = new ObjectStream({
     // Озвучку кадра запускаем, как только дописана реплика, — не дожидаясь элементов слайда.
     // И силуэты предметов начинаем грузить, как только модель назвала их словом.
     onPartial(buf) {
+      if (beatIndex === 0 || (early.on && !early.done)) earlyPartial(buf);
       const say = partialSay(buf);
       if (say && cleanSay(say)) { mark('say0'); startTts(cleanSay(say)); }
       for (const q of partialQueries(buf)) if (!preloaded.has(q)) { preloaded.add(q); emit({ type: 'preload', q }); }
@@ -454,9 +506,31 @@ function handleAsk(req, res, body) {
     },
     onObject(raw) {
       const o = parseLoose(raw);
+      if (early.on && !early.done) return earlyFinish(o || salvageBeat(raw));    // дописался первый кадр — досылаем остаток
       if (!o) { const s = salvageBeat(raw); if (s) acceptBeat(s, true); else log('строка от модели не разобрана:', raw.slice(0, 120)); return; }
-      if (typeof o.say === 'string' && cleanSay(o.say)) acceptBeat(o);
+      handleObj(o);
+    },
+    // недописанная строка (модель забыла кавычку или ответ оборвался) — спасаем, что можно
+    onBroken(raw) {
+      if (early.on && !early.done) return earlyFinish(salvageBeat(raw));
+      const s = salvageBeat(raw); if (s) acceptBeat(s, true);
+    },
+  });
+
+  // Строка ответа: кадр, план, источники, продолжения.
+  function handleObj(o) {
+    {
+      if (typeof o.say === 'string' && cleanSay(o.say)) {
+        if (o._cont && !o.layout && !o.clear) o.clear = true;     // продолжение с поиском начинается с нового слайда
+        acceptBeat(o);
+      }
+      else if (Array.isArray(o.next)) {
+        // последняя строка — что спросить дальше: кнопки под ответом
+        const items = o.next.filter(s => typeof s === 'string').map(s => cleanSay(s).slice(0, 80)).filter(Boolean).slice(0, 3);
+        if (items.length) emit({ type: 'next', items });
+      }
       else if (typeof o.title === 'string' && o.title.trim()) {
+        if (job.title) return;                                     // план продолжения — второй раз не нужен
         mark('meta');
         job.title = o.title.trim().slice(0, 60);
         emit({ type: 'meta', title: job.title });
@@ -467,13 +541,47 @@ function handleAsk(req, res, body) {
           .map(s => ({ title: String(s.title || s.url).slice(0, 120), url: s.url }));
         if (items.length) emit({ type: 'sources', items });
       }
-    },
-    // недописанная строка (модель забыла кавычку или ответ оборвался) — спасаем, что можно
-    onBroken(raw) { const s = salvageBeat(raw); if (s) acceptBeat(s, true); },
-  });
+    }
+  }
+
+  // Вторая часть ответа с поиском: свой процесс модели с WebSearch. Её строки копятся, пока не договорена
+  // вводная часть, и идут следом. Озвучку готовим заранее — к своей очереди фраза уже со звуком.
+  const B = twoStage ? { proc: new ClaudeProc(), queue: [], done: false, aDone: false, ev: null, timer: null } : null;
+  if (B) {
+    const takeB = o => {
+      if (!o || job.done) return;
+      o._cont = !B.started; if (typeof o.say === 'string' && cleanSay(o.say)) { B.started = true; startTts(cleanSay(o.say)); }
+      if (B.aDone) handleObj(o); else B.queue.push(o);
+    };
+    const parserB = new ObjectStream({ onObject: raw => takeB(parseLoose(raw) || salvageBeat(raw)), onBroken: raw => takeB(salvageBeat(raw)) });
+    const doneB = ev => {
+      if (B.done) return;
+      B.done = true; B.ev = ev; clearTimeout(B.timer); parserB.end();
+      log(`продолжение с поиском: ${ev ? 'готово' : 'не пришло'} за ${T()}мс`);
+      if (B.aDone) finish(B.evA);
+    };
+    B.proc.onEvent = ev => {
+      if (job.done) return;
+      if (ev.type === 'stream_event') {
+        const e = ev.event;
+        if (e.type === 'content_block_start' && e.content_block?.type === 'tool_use') { job.searched = true; emit({ type: 'status', stage: 'searching' }); }
+        else if (e.type === 'content_block_delta' && e.delta?.type === 'text_delta') parserB.feed(e.delta.text);
+      } else if (ev.type === 'assistant') {
+        for (const b of ev.message?.content || []) if (b.type === 'tool_use' && b.input?.query) emit({ type: 'status', stage: 'searching', query: String(b.input.query).slice(0, 120) });
+      } else if (ev.type === 'result') doneB(ev);
+    };
+    B.proc.onExit = () => doneB(null);
+    B.timer = setTimeout(() => { B.proc.kill(); doneB(null); }, 45e3);      // поиск завис — договариваем то, что есть
+    B.proc.send(buildPrompt(question, 'on', 'cont'));
+  }
 
   const finish = async ev => {
     if (job.finishing || job.done) return;
+    if (B && !B.aDone) {                                           // вводная часть договорена — теперь очередь продолжения
+      B.aDone = true; B.evA = ev; parser.end();
+      for (const o of B.queue.splice(0)) handleObj(o);
+      if (!B.done) return;
+    }
     job.finishing = true;
     parser.end();
     const bad = ev.is_error || (ev.subtype && ev.subtype !== 'success');
@@ -484,7 +592,8 @@ function handleAsk(req, res, body) {
       return fail(bad ? `Claude: ${hint}` : `Модель ответила не сценарием: ${hint}`);
     }
     await Promise.allSettled(pending);
-    const u = ev.usage || {};
+    const u = { ...(ev?.usage || {}) };                            // расход — обеих частей ответа
+    for (const [k, v] of Object.entries(B?.ev?.usage || {})) if (typeof v === 'number') u[k] = (u[k] || 0) + v;
     mark('done');
     const check = validateScript(job.beats);
     const timing = { ...job.marks, firstText: job.firstText };
@@ -511,12 +620,12 @@ function handleAsk(req, res, body) {
     job.hedge = why;
     procs.add(b);
     wire(b);
-    b.send(buildPrompt(question, 'off'));
+    b.send(buildPrompt(question, 'off', stageA));
     log(`подстраховка на ${T()}мс (${why}): запущена запасная (${cfg.claude.fallbackModel})`);
     setTimeout(ensureWarmBackup, 3000);
   };
   const armBackup = () => {
-    if (hedgeTimer || !cfg.claude.fallbackModel || search === 'on') return;
+    if (hedgeTimer || !cfg.claude.fallbackModel || searchA === 'on') return;
     hedgeTimer = setTimeout(() => { if (thinkFrom) startBackup('думает'); }, cfg.claude.hedgeAfterMs ?? 700);
   };
 
@@ -559,14 +668,15 @@ function handleAsk(req, res, body) {
   };
 
   emit({ type: 'start', id: job.id, warm: wasWarm });
+  if (B) emit({ type: 'countdown', n: 3 });                       // страница: песочный отсчёт, пока ищем
   if (proc.dead) return fail(`Claude CLI не запустился. ${proc.stderr.trim().slice(-300)}`);
   wire(proc);
   if (process.env.EXPLAIN_FORCE_BACKUP) { drop(proc); startBackup('отладка'); }   // отладка: отвечать только запасной моделью
   else {
-    proc.send(buildPrompt(question, search)); mark('sent');
+    proc.send(buildPrompt(question, searchA, stageA)); mark('sent');
     // основная модель молчит дольше обычного (её первый текст — ≈0,75 с) — не ждём, подключаем запасную
     const deadline = cfg.claude.hedgeTextMs ?? 1300;
-    if (cfg.claude.fallbackModel && search !== 'on' && deadline > 0) setTimeout(() => { if (!job.firstText && !job.done) startBackup('молчит'); }, deadline);
+    if (cfg.claude.fallbackModel && searchA !== 'on' && deadline > 0) setTimeout(() => { if (!job.firstText && !job.done) startBackup('молчит'); }, deadline);
   }
   // свежий прогретый процесс для следующего вопроса — после первого кадра или через 3 с, что раньше
   let refilled = false;

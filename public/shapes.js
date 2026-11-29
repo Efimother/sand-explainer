@@ -1093,6 +1093,36 @@ export class Scene {
     this.engine.shot(PULLBACK, 2.2);
   }
 
+  /**
+   * Отсчёт из песка, пока модель ищет в сети: цифры from…1, каждая перетекает в следующую; потом песок взлетает
+   * стаей, и из неё собирается первый слайд. done(true) — отсчёт кончился; done(false) — его прервал новый вопрос.
+   */
+  async countdown(from = 3, step = 1, done = () => {}) {
+    this.clear(); this.shadowOn = false;
+    const gen = this._camGen;
+    const glyph = k => `<svg viewBox='0 0 100 60'><text x='50' y='47' font-size='46' font-weight='700' font-family='Arial, Helvetica, sans-serif' text-anchor='middle'>${k}</text></svg>`;
+    const digits = Array.from({ length: Math.max(1, from) }, (_, j) => from - j);
+    await Promise.all(digits.map(k => this.preloadScene({ svg: glyph(k) }, 0)));
+    let prev = null;
+    for (const k of digits) {
+      if (gen !== this._camGen) return done(false);
+      if (prev) {                                                 // песок прежней цифры перетекает в следующую
+        const parts = this.groups.get(prev) || [];
+        const idx = parts.flatMap(p => this.engine.byId.get(p)?.idx || []);
+        for (const p of parts) this.remove(p, 'none', true);
+        this.groups.delete(prev);
+        this._prefer = idx.length ? idx : null;
+      }
+      const id = 'cd' + k, ids = this._addScene({ svg: glyph(k), x: 50, y: 27.5, _w: 98, _h: 54 }, id, 0.02);
+      this.groups.set(id, ids); prev = id;
+      await new Promise(r => setTimeout(r, step * 1000));
+    }
+    if (gen !== this._camGen) return done(false);
+    this.clear('none', null, 1.3);
+    this.engine.shot(PULLBACK, 2.2);
+    done(true);
+  }
+
   /** Режим «покажи»: весь песок стаей превращается в одну сценку во весь экран. */
   showScene(spec) {
     this.showSceneStart();
@@ -1561,6 +1591,35 @@ export class Scene {
     if (assembling) lead = Math.max(lead, this.engine.fadeLeft() - 0.15);
     // start — когда слайд собран; камера трогается к первому объекту за 1,2 с до этого, вместе с лентами песка
     this._direct(beat, dur, words, assembling ? FE + 0.9 : 0, added, lead);
+    this._beat = { words, lead, t0: this.engine.time, focus: Array.isArray(beat.focus) ? beat.focus.map(String) : [] };
     return lead;
+  }
+
+  /**
+   * Элементы, которые модель дописала к уже показанному кадру (первый слайд приходит частями): собираются в тот же
+   * слайд — пока летит стая, вместе со всеми. Объект, о котором текущая фраза, сразу получает свет;
+   * объект, который диктор называет, выходит из тени на своём слове.
+   */
+  addLate(raw) {
+    const items = narrative((raw || []).filter(e => e && typeof e === 'object'));
+    if (!items.length) return [];
+    for (const e of items) if (!isLink(e) && e.id != null) this.specs.set(String(e.id), e);
+    const base = this.engine.flockEnd > this.engine.time ? 0.05 : 0.1, added = [];
+    items.forEach((e, k) => { if (!isLink(e)) added.push(...this.add(e, base + Math.min(0.25, k * 0.03))); });
+    items.forEach((e, k) => { if (isLink(e)) added.push(...this.add(e, base + 0.2 + Math.min(0.25, k * 0.03))); });
+    const B = this._beat;
+    if (!B || !added.length) return added;
+    const voiceIn = B.lead - (this.engine.time - B.t0);             // через сколько секунд (или сколько уже) звучит фраза
+    const fresh = items.filter(e => !isLink(e) && (this.els.has(String(e.id)) || this.groups.has(String(e.id)))).map(e => String(e.id));
+    const hot = B.focus.filter(id => fresh.includes(id.split('.')[0]));
+    if (hot.length && !(this._stage || []).some(id => hot.includes(id))) { this._cue(Math.max(0, voiceIn - 0.25), hot, 2.2); return added; }
+    const gen = this._camGen;
+    for (const id of fresh) {
+      const at = this._mentionAt(id, B.words, true);
+      if (at == null) continue;
+      const go = () => { if (gen === this._camGen) this._reveal(id); }, t = voiceIn + at;
+      if (t <= 0.02) go(); else setTimeout(go, t * 1000);
+    }
+    return added;
   }
 }

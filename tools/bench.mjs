@@ -36,14 +36,17 @@ for (let rep = 0; rep < REPEAT; rep++) for (const q of QUESTIONS) {
   const beats = evs.filter(e => e.type === 'beat'), audio = evs.filter(e => e.type === 'audio');
   const done = evs.find(e => e.type === 'done') || {}, err = evs.find(e => e.type === 'error');
   const a0 = audio.find(a => a.i === 0);
+  for (const ev of evs.filter(e => e.type === 'add')) { const b = beats.find(x => x.i === ev.i); if (b) b.add = [...(b.add || []), ...ev.add]; }   // первый слайд приходит частями
+  const next = evs.find(e => e.type === 'next')?.items || [], meta = evs.find(e => e.type === 'meta');
   const r = {
     q, error: err?.message, timing: done.timing || {}, firstFrame: Math.max(beats[0]?._at || 0, a0?._at || 0), done: done._at,
     backup: !!done.backup, beats: beats.length, words: beats.reduce((s, b) => s + b.say.split(/\s+/).length, 0),
     speech: +audio.reduce((s, a) => s + (a.dur || 0), 0).toFixed(1), fixes: done.fixes || 0, issues: done.issues || [],
-    script: beats.map(b => ({ say: b.say, layout: b.layout, focus: b.focus, add: b.add })),
+    next, title: meta?.title,
+    script: beats.map(b => ({ h: b.h, say: b.say, layout: b.layout, focus: b.focus, add: b.add })),
   };
   out.push(r);
-  console.log(`${q}\n  раскадровка ${r.timing.meta ?? '—'} | фраза ${r.timing.say0 ?? '—'} | кадр ${r.timing.beat0 ?? '—'} | голос готов ${r.timing.tts0 ?? '—'} | первый кадр ${r.firstFrame} | всё ${r.done} мс`
+  console.log(`${q}\n  раскадровка ${r.timing.meta ?? '—'} | фраза ${r.timing.say0 ?? '—'} | кадр ${r.timing.beat0 ?? '—'}${r.timing.early != null ? ' (частями)' : ''} | голос готов ${r.timing.tts0 ?? '—'} | первый кадр ${r.firstFrame} | всё ${r.done} мс`
     + `\n  фраз ${r.beats}, слов ${r.words}, речь ${r.speech} с, исправлений ${r.fixes}, замечания: ${r.issues.join(', ') || 'нет'}${r.backup ? ', ответила запасная модель' : ''}${r.error ? '\n  ОШИБКА ' + r.error : ''}`);
   await sleep(1500);
 }

@@ -75,3 +75,14 @@ test('resolveSlot и guessLayout', () => {
   assert.equal(guessLayout(['whole', 'part']), 'zoom');
   assert.equal(guessLayout([]), 'focus');
 });
+
+test('первый кадр частями: взгляд на ещё не пришедшее не выбрасывается, досланное чинится', () => {
+  const n = new ScriptNormalizer();
+  const b = n.beat({ say: 'Ты вводишь имя.', layout: 'process', focus: ['res'], add: [{ id: 'pc', t: 'icon', name: 'laptop', slot: '1' }] }, { partial: true });
+  assert.deepEqual(b.focus, ['res']);
+  assert.equal(n.has('res'), false);
+  const late = n.late([{ id: 'res', t: 'icon', name: 'virus', slot: '1' }], 0);
+  assert.equal(late[0].t, 'pic');                                   // значок не из набора → силуэт
+  assert.notEqual(late[0].slot, '1');                               // ячейка 1 занята — без наложения
+  assert.equal(n.has('res'), true);
+});
