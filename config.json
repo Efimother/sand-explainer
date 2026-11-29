@@ -1,0 +1,23 @@
+{
+  "port": 4820,
+  "claude": {
+    "model": "claude-haiku-5-5",
+    "effort": "low",
+    "fallbackModel": "haiku",
+    "hedgeAfterMs": 450,
+    "bin": ""
+  },
+  "tts": {
+    "model": "eleven_turbo_v2_5",
+    "voiceId": "0BcDz9UPwL3MpsnTeUlO",
+    "voiceName": "Denis",
+    "language": "ru",
+    "format": "mp3_22050_32",
+    "speed": 0.85,
+    "pause": 0.5
+  },
+  "show": {
+    "model": "claude-sonnet-5-5",
+    "effort": "low"
+  }
+}

@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Песок</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23dcebf9'/%3E%3Ccircle cx='11' cy='20' r='4' fill='%23c99a4e'/%3E%3Ccircle cx='20' cy='13' r='5' fill='%23b07a32'/%3E%3Ccircle cx='22' cy='23' r='3' fill='%23dfc084'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main class="shell">
+  <section class="stage" id="stage" aria-label="Экран объяснения">
+    <canvas id="gl"></canvas>
+    <!-- Надписи схемы: обычный текст в том же «пространстве», что и песок -->
+    <div class="space"><div class="labels" id="labels"></div></div>
+
+    <div class="stage-top">
+      <nav class="crumbs" id="crumbs" aria-label="Ход разговора"></nav>
+      <ol class="rail" id="rail" aria-label="Шаги объяснения"></ol>
+      <div class="tools">
+        <button class="tool" id="btnReplay" type="button" title="Повторить объяснение" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v6h6"/><path d="M4.6 14a8 8 0 1 0 1.7-7.6L4 10"/></svg>
+        </button>
+        <button class="tool" id="btnTheme" type="button" title="Светлая или тёмная тема">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg>
+        </button>
+        <button class="tool" id="btnMute" type="button" title="Звук">
+          <svg viewBox="0 0 24 24" aria-hidden="true" id="icoSound"><path d="M4 9.5v5h4l5 4v-13l-5 4z"/><path class="wave" d="M16.5 8.5a5 5 0 0 1 0 7"/><path class="wave" d="M19 6a8.5 8.5 0 0 1 0 12"/><path class="off" d="M17 9.5l5 5M22 9.5l-5 5"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="status" id="status" role="status" aria-live="polite"></div>
+  </section>
+
+  <div class="subs" id="subs" aria-live="off"></div>
+
+  <form class="ask" id="askForm" autocomplete="off">
+    <button class="chip" id="btnNew" type="button" title="Забыть разговор и начать новую тему" hidden>Новая тема</button>
+    <input id="q" type="text" placeholder="Что объяснить? Например: как работает API" aria-label="Вопрос" maxlength="400" autofocus>
+    <button class="chip" id="btnSearch" type="button" title="Когда искать в интернете">Поиск: авто</button>
+    <button class="send" id="btnSend" type="submit" title="Спросить (Enter)" aria-label="Спросить">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5"/><path d="M5.5 11.5L12 5l6.5 6.5"/></svg>
+    </button>
+  </form>
+
+  <footer class="meta">
+    <span id="timing"></span>
+    <span class="credit">силуэты: <a href="https://game-icons.net" target="_blank" rel="noopener noreferrer">game-icons.net</a> · CC BY 3.0 · <a href="https://github.com/microsoft/fluentui-emoji" target="_blank" rel="noopener noreferrer">Fluent Emoji</a> · MIT · <a href="https://github.com/joypixels/emojione-legacy" target="_blank" rel="noopener noreferrer">EmojiOne</a> · CC BY 4.0 · <a href="https://pictogrammers.com/library/mdi/" target="_blank" rel="noopener noreferrer">MDI</a> · Apache 2.0 · <a href="https://healthicons.org" target="_blank" rel="noopener noreferrer">Healthicons</a> · MIT · <a href="https://openmoji.org" target="_blank" rel="noopener noreferrer">OpenMoji</a> · CC BY-SA 4.0</span>
+    <span id="sources"></span>
+  </footer>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>
