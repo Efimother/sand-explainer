@@ -144,6 +144,28 @@ function renderBoard(beats) {
   });
 }
 
+// Сценка «покажи»: «Хорошо» — закрепить в библиотеке; «Перерисуй» — удалить и нарисовать заново.
+function renderSceneRate(subject, good) {
+  nextEl.textContent = '';
+  if (good) { nextEl.hidden = true; return; }
+  const add = (label, fn, title) => { const b = document.createElement('button'); b.type = 'button'; b.className = 'chip'; b.textContent = label; b.title = title; b.addEventListener('click', fn); nextEl.append(b); };
+  add('Хорошо', async () => { nextEl.hidden = true; try { await post('/api/scene-rate', { subject, good: true }); } catch {} }, 'Оставить эту сценку в библиотеке как есть');
+  add('Перерисуй', async () => { nextEl.hidden = true; try { await post('/api/scene-rate', { subject, good: false }); } catch {} ask('перерисуй ' + subject); }, 'Удалить из библиотеки и нарисовать заново');
+  nextEl.hidden = false;
+}
+
+// Снимок кадра сценки (уменьшенный) — модели на проверку глазами.
+async function reviewScene(subject) {
+  try {
+    engine._draw();
+    const c = document.createElement('canvas');
+    c.width = 800; c.height = Math.round(800 * engine.canvas.height / engine.canvas.width);
+    c.getContext('2d').drawImage(engine.canvas, 0, 0, c.width, c.height);
+    const image = c.toDataURL('image/jpeg', 0.78).split(',')[1];
+    await post('/api/scene-review', { subject, image });
+  } catch {}
+}
+
 // Под ответом — что дальше: три постоянных хода и вопросы, которые модель предложила последней строкой.
 const nextEl = $('next');
 const NEXT_FIXED = [
@@ -530,8 +552,14 @@ async function ask(question) {
       case 'audio': player.onAudio(ev); break;
       case 'sources': renderSources(ev.items); break;
       case 'done':
-        if (ev.show) break;
+        if (ev.show) {
+          // сценка: человек оценивает её; новую (нарисованную моделью) через пару секунд смотрит и модель — по снимку кадра
+          if (ev.subject) renderSceneRate(ev.subject, ev.good);
+          if (ev.source === 'model' && ev.subject) setTimeout(() => { if (S.ctrl === ctrl) reviewScene(ev.subject); }, 3500);
+          break;
+        }
         player.onStreamDone();
+        if (ev.saved) { renderTiming('ответ из сохранённых — «заново …», чтобы объяснить по-новому'); break; }
         renderTiming(`сценарий целиком ${sec(ev.t)}   ${ev.searched ? 'с поиском' : 'без поиска'}`
           + (ev.backup ? `   основная модель задумалась на ${sec(ev.thinkMs)} — ответила запасная`
             : ev.thinkMs > 800 ? `   модель думала ${sec(ev.thinkMs)}` : ''));

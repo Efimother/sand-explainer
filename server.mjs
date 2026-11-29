@@ -12,6 +12,7 @@ import { ScriptNormalizer, cleanSay, plainSay, voiceSay, knownIcon, knownSolid }
 import { createLibrary, normKey } from './lib/library.mjs';
 import { requestProblem } from './lib/guard.mjs';
 import { validateScript } from './lib/validate.mjs';
+import { createAnswers } from './lib/answers.mjs';
 
 const ROOT = import.meta.dirname;
 const PUBLIC = path.join(ROOT, 'public');
@@ -33,6 +34,9 @@ const SCENES = path.join(ROOT, 'scenes');
 const library = createLibrary(SCENES, (...a) => log(...a));
 // Замеры (только время этапов и исправления, без текста вопросов) — в data/, она не попадает в репозиторий.
 const DATA = path.join(ROOT, 'data');
+// Готовые ответы (сценарий + голос) — тоже в data/: повторный вопрос в начале разговора показывается мгновенно.
+const answers = createAnswers(path.join(DATA, 'answers'), (...a) => log(...a));
+const promptHash = () => crypto.createHash('sha1').update(systemPrompt()).digest('hex').slice(0, 12);
 function writeMetric(obj) {
   try { fs.mkdirSync(DATA, { recursive: true }); fs.appendFileSync(path.join(DATA, 'metrics.jsonl'), JSON.stringify({ at: new Date().toISOString(), ...obj }) + '\n'); } catch {}
 }
@@ -163,8 +167,10 @@ class ClaudeProc {
     this.child.on('error', err => { this.dead = true; this.stderr += String(err.message || err); this.onExit?.(-1); });
     this.child.on('exit', code => { this.dead = true; this.onExit?.(code); });
   }
-  send(text) {
-    this.child.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] } }) + '\n');
+  send(text) { this.sendContent([{ type: 'text', text }]); }
+  /** Сообщение из нескольких частей — например, кадр сценки (картинка) и текст. */
+  sendContent(content) {
+    this.child.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content } }) + '\n');
   }
   kill() {
     if (this.dead) return;
@@ -371,6 +377,15 @@ function handleAsk(req, res, body) {
   const show = showRequest(question);
   if (show) return handleShow(res, question, show);
 
+  // Тот же вопрос уже объясняли (в начале разговора, без поиска) — показываем сохранённый ответ мгновенно.
+  // «Заново …» — человек просит новый.
+  const fresh = answers.wantsFresh(question);
+  const needSearch = search === 'on' || (search === 'auto' && FRESH.test(question));
+  if (!history.length && !needSearch && !fresh) {
+    const saved = answers.get(question, promptHash());
+    if (saved) return replayAnswer(res, question, saved);
+  }
+
   const t0 = Date.now();
   const T = () => Date.now() - t0;
   res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
@@ -381,7 +396,8 @@ function handleAsk(req, res, body) {
   const twoStage = (search === 'on' || (search === 'auto' && FRESH.test(question))) && cfg.claude.searchIntro !== false;
   const searchA = twoStage ? 'off' : search, stageA = twoStage ? 'intro' : null;
   const { proc, wasWarm } = takeProc();
-  const job = { says: [], beats: [], title: null, searched: false, firstText: 0, thinkMs: 0, done: false, aborted: false, id: t0.toString(36), marks: {} };
+  const job = { says: [], beats: [], audio: [], next: null, title: null, searched: false, firstText: 0, thinkMs: 0, done: false, aborted: false, id: t0.toString(36), marks: {} };
+  const firstInDialog = !history.length;
   const mark = k => { if (job.marks[k] == null) job.marks[k] = T(); };
   const ttsAbort = new AbortController();
   const norm = new ScriptNormalizer();
@@ -450,6 +466,7 @@ function handleAsk(req, res, body) {
     job.beats.push(b);
     emit({ type: 'beat', i, ...b, say: plainSay(b.say) });
     pending.push(startTts(b.say).then(r => {
+      job.audio[i] = r.error ? null : { b64: r.b64, words: r.words, dur: r.dur };
       if (r.error) emit({ type: 'audio', i, error: r.error });
       else emit({ type: 'audio', i, b64: r.b64, words: r.words, dur: r.dur });
     }));
@@ -527,7 +544,7 @@ function handleAsk(req, res, body) {
       else if (Array.isArray(o.next)) {
         // последняя строка — что спросить дальше: кнопки под ответом
         const items = o.next.filter(s => typeof s === 'string').map(s => cleanSay(s).slice(0, 80)).filter(Boolean).slice(0, 3);
-        if (items.length) emit({ type: 'next', items });
+        if (items.length) { job.next = items; emit({ type: 'next', items }); }
       }
       else if (typeof o.title === 'string' && o.title.trim()) {
         if (job.title) return;                                     // план продолжения — второй раз не нужен
@@ -607,6 +624,10 @@ function handleAsk(req, res, body) {
       timing, thinkMs: job.thinkMs, beats: check.beats, slides: check.slides, words: check.words, types: check.types,
       fixes: norm.fixes.map(f => f.msg.replace(/«[^»]*»/g, '«…»')), issues: check.issues.map(x => x.kind), qLen: question.length,
       tokens: { cacheRead: u.cache_read_input_tokens || 0, cacheCreate: u.cache_creation_input_tokens || 0, out: u.output_tokens || 0 } });
+    // законченный ответ в начале разговора, без поиска и со звуком — в сохранённые: повторный вопрос покажется мгновенно
+    if (firstInDialog && !B && !job.searched && !job.aborted && beatIndex >= 4 && job.audio.filter(Boolean).length >= beatIndex - 1) {
+      answers.put(question, promptHash(), { title: job.title, beats: job.beats, audio: job.audio, next: job.next });
+    }
     if (norm.fixes.length) log(`исправлено в сценарии: ${norm.fixes.map(f => `#${f.i + 1} ${f.msg}`).join('; ')}`);
     log(`готово: «${question.slice(0, 50)}» кадров=${beatIndex} первый текст=${job.firstText}мс всего=${T()}мс размышления=${job.thinkMs}мс поиск=${job.searched} прогрет=${wasWarm} запасная=${!!winner?.backup}`);
     close();
@@ -729,6 +750,57 @@ function refineScene(subject, query) {
   p.send(`Покажи: ${subject}\n[Доработка. У тебя есть WebSearch: сначала сделай ровно один запрос — «${query || subject}», — и нарисуй по найденному точнее: устройство, пропорции, как движутся части. data-unsure не ставь.]`);
 }
 
+/** Сохранённый ответ: все кадры и голос сразу — проигрыватель покажет их в своём темпе. */
+function replayAnswer(res, question, saved) {
+  res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
+  const t0 = Date.now(), id = t0.toString(36), n = saved.beats.length;
+  const emit = o => { if (!res.writableEnded) res.write(JSON.stringify({ ...o, t: Date.now() - t0 }) + '\n'); };
+  emit({ type: 'start', id, warm: true, saved: true });
+  if (saved.title) emit({ type: 'meta', title: saved.title });
+  saved.beats.forEach((b, i) => {
+    emit({ type: 'beat', i, ...b, say: plainSay(b.say) });
+    const a = saved.audio?.[i];
+    emit(a ? { type: 'audio', i, b64: a.b64, words: a.words, dur: a.dur } : { type: 'audio', i, error: 'голос не сохранился — субтитры' });
+  });
+  if (saved.next?.length) emit({ type: 'next', items: saved.next });
+  emit({ type: 'done', id, beats: n, saved: true, searched: false, timing: { done: Date.now() - t0 } });
+  history.push({ q: question, title: saved.title || question.slice(0, 40), says: saved.beats.map(b => plainSay(b.say)) });
+  if (history.length > 12) history = history.slice(-12);
+  writeMetric({ kind: 'ask', id, saved: true, beats: n, qLen: question.length });
+  log(`ответ из сохранённых: «${question.slice(0, 50)}» кадров=${n} за ${Date.now() - t0}мс`);
+  res.end();
+}
+
+// Проверка глазами: кадр новой сценки (снимок со страницы) смотрит модель и, если что-то не так, присылает исправленный
+// рисунок — следующий показ уже лучше. По одной за раз; отмеченные «хорошо» и уже проверенные не трогаем.
+let reviewing = false;
+function reviewScene(subject, imageB64) {
+  if (reviewing || !CLAUDE_BIN || cfg.show?.review === false) return 'выключено или занято';
+  const sc = library.find(subject);
+  if (!sc || !sc.auto || sc.good || sc.reviewed || typeof sc.svg !== 'string') return 'нечего проверять';
+  reviewing = true;
+  const t0 = Date.now(), p = new ClaudeProc({ show: true });
+  let text = '';
+  const stop = () => { reviewing = false; p.onEvent = null; p.onExit = null; p.kill(); clearTimeout(timer); };
+  const timer = setTimeout(stop, 90e3);
+  p.onEvent = ev => {
+    if (ev.type === 'stream_event' && ev.event.type === 'content_block_delta' && ev.event.delta?.type === 'text_delta') text += ev.event.delta.text;
+    else if (ev.type === 'result') {
+      const a = text.indexOf('<svg'), b = text.lastIndexOf('</svg>');
+      if (ev.is_error || (ev.subtype && ev.subtype !== 'success')) log(`проверка глазами не удалась: «${subject}» ${String(ev.result || '').slice(0, 160)}`);
+      else if (a >= 0 && b > a) { library.save(subject, { title: sc.title, keys: sc.keys, svg: text.slice(a, b + 6), refined: true, reviewed: true }); log(`сценка исправлена после проверки глазами: «${subject}» за ${Date.now() - t0}мс`); }
+      else { library.mark(subject, { reviewed: true }); log(`сценка проверена глазами — без замечаний: «${subject}»`); }
+      stop();
+    }
+  };
+  p.onExit = () => stop();
+  p.sendContent([
+    { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: imageB64 } },
+    { type: 'text', text: `Это кадр твоей сценки «${subject}», собранной из песка по этому SVG:\n${sc.svg}\n\n[Проверка глазами. Узнаётся ли предмет с первого взгляда? Верны ли пропорции и расположение частей, не слиплись ли они, не обрезано ли что-то краем? Если всё хорошо — ответь одним словом OK. Если нет — пришли исправленный SVG целиком, по тем же правилам, без пояснений.]` },
+  ]);
+  return 'проверка запущена';
+}
+
 function handleShow(res, question, { subject, fresh }) {
   const t0 = Date.now(), T = () => Date.now() - t0;
   res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
@@ -755,7 +827,7 @@ function handleShow(res, question, { subject, fresh }) {
   if (known) {
     emit({ type: 'meta', title: known.title || subject });
     emit({ type: 'scene', spec: { title: known.title || subject, ...(known.svg ? { svg: known.svg } : { parts: known.parts }) }, source: known.auto ? 'library-auto' : 'library' });
-    emit({ type: 'done', show: true, searched: false, source: 'library' });
+    emit({ type: 'done', show: true, searched: false, source: 'library', subject, good: !!known.good });
     log(`сценка из библиотеки: «${subject}» (${path.basename(known.file)}) ${T()}мс`);
     return close();
   }
@@ -798,7 +870,7 @@ function handleShow(res, question, { subject, fresh }) {
         const unsure = /data-unsure=['"]true/.test(rootTag), query = (/data-query=['"]([^'"]+)/.exec(rootTag) || [])[1];
         if (unsure) setTimeout(() => refineScene(subject, query), 300);
       }
-      emit({ type: 'done', show: true, source: 'model' });
+      emit({ type: 'done', show: true, source: 'model', subject });
       log(`сценка от модели: «${subject}» частей=${parts} размышления с=${thinkAt || 'нет'} первый текст=${firstText}мс первая часть=${firstPart}мс всего=${T()}мс`);
       close();
     }
@@ -821,11 +893,11 @@ function sendJson(res, code, obj) {
   res.end(JSON.stringify(obj));
 }
 
-function readBody(req) {
+function readBody(req, max = 1e5) {
   return new Promise((resolve, reject) => {
     let s = '';
     req.setEncoding('utf8');
-    req.on('data', d => { s += d; if (s.length > 1e5) { reject(new Error('слишком большой запрос')); req.destroy(); } });
+    req.on('data', d => { s += d; if (s.length > max) { reject(new Error('слишком большой запрос')); req.destroy(); } });
     req.on('end', () => { try { resolve(s ? JSON.parse(s) : {}); } catch (e) { reject(e); } });
     req.on('error', reject);
   });
@@ -866,6 +938,18 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/ask') return handleAsk(req, res, await readBody(req));
+    // оценка сценки человеком: «хорошо» закрепляет, «перерисуй» удаляет собранное моделью
+    if (req.method === 'POST' && url.pathname === '/api/scene-rate') {
+      const b = await readBody(req);
+      const ok = typeof b.subject === 'string' && library.rate(b.subject.slice(0, 120), !!b.good);
+      return sendJson(res, 200, { ok });
+    }
+    // кадр новой сценки для проверки глазами (снимок до ~1,5 МБ)
+    if (req.method === 'POST' && url.pathname === '/api/scene-review') {
+      const b = await readBody(req, 2e6);
+      const img = typeof b.image === 'string' && /^[A-Za-z0-9+/=]+$/.test(b.image) ? b.image : null;
+      return sendJson(res, 200, { status: img && typeof b.subject === 'string' ? reviewScene(b.subject.slice(0, 120), img) : 'нет кадра' });
+    }
     if (req.method === 'POST' && url.pathname === '/api/metrics') {
       // замеры со страницы: когда началось движение и зазвучал голос, сколько ждали силуэты и т. п. — только числа
       const b = await readBody(req);

@@ -69,3 +69,17 @@ test('проверка сценария: пустой слайд, одиноки
   assert.ok(kinds.includes('lone-slide'));                         // слайд process — одна фраза
   assert.ok(kinds.includes('repeat'));
 });
+
+test('сохранённые ответы: тот же вопрос — тот же ответ; другая инструкция или «заново» — нет', async () => {
+  const fs = await import('node:fs'), os = await import('node:os'), path = await import('node:path');
+  const { createAnswers } = await import('../lib/answers.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'answers-'));
+  const A = createAnswers(dir);
+  assert.equal(A.get('Как работает DNS?', 'p1'), null);
+  A.put('Как работает DNS?', 'p1', { title: 'DNS', beats: [{ say: 'a' }] });
+  assert.equal(A.get('как работает dns', 'p1').title, 'DNS');          // регистр и знаки не важны
+  assert.equal(A.get('Как работает DNS?', 'p2'), null);                 // инструкция модели поменялась
+  assert.equal(A.wantsFresh('Заново: как работает DNS?'), true);
+  assert.equal(A.wantsFresh('Как работает DNS?'), false);
+  fs.rmSync(dir, { recursive: true, force: true });
+});

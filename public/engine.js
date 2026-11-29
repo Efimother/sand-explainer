@@ -817,7 +817,7 @@ export class DotEngine {
 
   _draw() {
     const gl = this.gl, c = this.canvas, T = this.theme;
-    gl.viewport(0, 0, c.width, c.height);
+    gl.viewport(0, 0, gl.drawingBufferWidth || c.width, gl.drawingBufferHeight || c.height);   // буфер бывает меньше запрошенного холста
 
     gl.disable(gl.BLEND);
     gl.useProgram(this.bgProg);
