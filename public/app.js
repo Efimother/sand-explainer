@@ -20,6 +20,7 @@ const crumbsEl = $('crumbs'), timingEl = $('timing'), sourcesEl = $('sources');
 const form = $('askForm'), input = $('q');
 const btnCam = $('btnCam');
 const btnNew = $('btnNew'), btnSearch = $('btnSearch'), btnReplay = $('btnReplay'), btnMute = $('btnMute'), btnTheme = $('btnTheme');
+const btnPause = $('btnPause'), btnBoard = $('btnBoard'), btnRate = $('btnRate'), btnSubs = $('btnSubs'), boardEl = $('board');
 
 const store = {
   get(k, d) { try { return localStorage.getItem('dots.' + k) ?? d; } catch { return d; } },
@@ -49,6 +50,8 @@ motionMq.addEventListener?.('change', e => {
   renderCam();
 });
 const S = {
+  rate: +store.get('rate', '1') || 1,              // темп речи: 0.85 / 1 / 1.25
+  subs: store.get('subs', '1') === '1',            // субтитры под сценой
   cam: store.get('cam', reduceMotion ? 'light' : 'soft'),
   search: store.get('search', 'auto'),
   muted: store.get('muted', '0') === '1',
@@ -105,6 +108,40 @@ function renderTiming(extra = '') {
   timingEl.append('первый кадр ');
   const b = document.createElement('b'); b.textContent = sec(S.firstFrame);
   timingEl.append(b, '   ', extra);
+}
+
+// Пауза: кнопка и пробел.
+function renderPause(p) { btnPause.classList.toggle('paused', p.holds.has('user')); btnPause.title = p.holds.has('user') ? 'Продолжить (пробел)' : 'Пауза (пробел)'; }
+function togglePause() {
+  if (player.finished || (!player.active && player.cur < 0)) return;
+  if (player.holds.has('user')) player.resume('user'); else player.pause('user');
+  renderPause(player);
+}
+function renderRate() { btnRate.textContent = (S.rate === 1 ? '1' : String(S.rate).replace('.', ',')) + '×'; if (player.active?.el) player.active.el.playbackRate = S.rate; }
+function renderSubs() { btnSubs.classList.toggle('off', !S.subs); subsEl.classList.toggle('off', !S.subs); btnSubs.title = S.subs ? 'Субтитры: показаны' : 'Субтитры: скрыты'; }
+
+// Конспект: слайды ответа и тезисы шагов (h). Клик по тезису — показ с этого шага.
+function renderBoard(beats) {
+  boardEl.textContent = '';
+  if (!beats?.length) return;
+  const head = document.createElement('h3'), close = document.createElement('button');
+  head.textContent = 'Конспект'; close.type = 'button'; close.textContent = '✕'; close.title = 'Скрыть';
+  close.addEventListener('click', () => { boardEl.hidden = true; store.set('board', '0'); });   // закрыл — больше сам не открываем
+  head.append(close); boardEl.append(head);
+  let sec = null, ol = null, k = 0;
+  beats.forEach((b, i) => {
+    const fresh = i === 0 || b.clear || (b.layout && b.layout !== beats[i - 1]?.layout);
+    if (fresh || !sec) {
+      sec = document.createElement('section'); ol = document.createElement('ol');
+      const t = document.createElement('b'); t.textContent = 'Слайд ' + (++k);
+      sec.append(t, ol); boardEl.append(sec);
+    }
+    const li = document.createElement('li');
+    li.textContent = b.h || b.say.split(/\s+/).slice(0, 5).join(' ') + '…';
+    li.title = b.say;
+    li.addEventListener('click', () => player.seek(i));
+    ol.append(li);
+  });
 }
 
 // Под ответом — что дальше: три постоянных хода и вопросы, которые модель предложила последней строкой.
@@ -188,6 +225,8 @@ class Player {
     this.finished = false;
     this.waiting = false;
     this.waitShown = false;
+    this.resume('user'); renderPause(this);
+    boardEl.hidden = true; btnBoard.hidden = true;
     subsEl.classList.remove('show');
     railEl.classList.remove('show');
     railEl.textContent = '';
@@ -285,13 +324,16 @@ class Player {
       renderTiming();
       railEl.classList.add('show');
     }
-    lead = scene.applyBeat(beat, dur, words, this.precued === n) || 0;     // смысловая пауза: камера успевает к первому объекту фразы
+    // темп речи: звук играет быстрее или медленнее — сцене даём время в реальных секундах
+    const rate = S.rate || 1, real = rate === 1 ? words : words.map(w => [w[0], w[1] / rate, (w[2] ?? w[1]) / rate]);
+    lead = scene.applyBeat(beat, dur / rate, real, this.precued === n) || 0;     // смысловая пауза: камера успевает к первому объекту фразы
+    btnPause.hidden = false;
     this.markRail(n, 0);
 
     this.renderSubs(act);
 
     const end = () => { if (gen === this.gen && this.active === act) this.endBeat(act); };
-    const timed = () => { act.el = null; act.started = performance.now(); if (n === 0) { markOnce('voice'); S.marks.timed = true; } this.later(end, dur * 1000 + 150); };
+    const timed = () => { act.el = null; act.started = performance.now(); if (n === 0) { markOnce('voice'); S.marks.timed = true; } this.later(end, act.dur * 1000 / (S.rate || 1) + 150); };
     act.started = performance.now() + lead * 1000;
     const voice = () => {
       if (gen !== this.gen || this.active !== act) return;
@@ -306,6 +348,7 @@ class Player {
       if (act.el) {
         act.el.muted = S.muted;
         act.el.currentTime = 0;
+        act.el.playbackRate = S.rate || 1;                                     // высота голоса сохраняется (preservesPitch)
         act.el.onended = end;
         act.el.onerror = () => { if (gen === this.gen && this.active === act) timed(); };
         if (n === 0) act.el.onplaying = () => markOnce('voice');
@@ -336,10 +379,36 @@ class Player {
     this.finished = true;
     btnReplay.hidden = false;
     renderNext(S.next || []);
+    btnPause.hidden = true;
+    renderBoard(this.beats); btnBoard.hidden = this.beats.length < 3;
+    boardEl.hidden = btnBoard.hidden || store.get('board', '1') !== '1';   // итоговая доска вместо застывшего последнего слайда
     scene.overview();    // в конце камера отъезжает на общий план, схема светится ровно — её можно спокойно рассмотреть
     sendMetrics({ beats: this.beats.length });
     this.later(() => { if (this.finished) subsEl.classList.remove('show'); }, 2600);
   }
+
+  /**
+   * Перейти к кадру n: слайд, на котором он стоит, собирается заново (уже рассказанное на нём — видно),
+   * и показ идёт с этого кадра. Шаг назад и вперёд, клик по оглавлению и по конспекту.
+   */
+  seek(n) {
+    if (!this.beats[n] || (!this.streamDone && n > this.beats.length - 1)) return;
+    this.gen++;
+    this.stopAudio(); clearTimeout(this.timer); this.timerFn = null;
+    this.active = null; this.finished = false; this.waiting = false; this.precued = -1;
+    this.resume('user'); renderPause(this);
+    boardEl.hidden = true; btnReplay.hidden = true; renderNext(null);
+    const starts = n => !!(this.beats[n].clear || (this.beats[n].layout && this.beats[n].layout !== this.beats[n - 1]?.layout && n > 0) || n === 0);
+    let s = n; while (s > 0 && !starts(s)) s--;
+    scene.clear();
+    for (let i = 0; i < n; i++) scene.applyBeat(this.beats[i], 0.01, null);     // состояние слайда к кадру n
+    scene.markRevealed(this.beats.slice(s, n).flatMap(b => b.focus || []));
+    this.cur = n - 1;
+    this.markRail(n, 0);
+    this.pump();
+  }
+  /** Номер кадра, который сейчас звучит (или следующий). */
+  get at() { return this.active ? this.active.n : this.cur + 1; }
 
   replay() {
     if (!this.beats.length) return;
@@ -356,7 +425,7 @@ class Player {
   tick() {
     const act = this.active;
     if (!act) return;
-    const t = act.el ? act.el.currentTime : (performance.now() - act.started) / 1000;
+    const t = act.el ? act.el.currentTime : (performance.now() - act.started) / 1000 * (S.rate || 1);   // время речи, а не часов
     for (let i = 0; i < act.words.length; i++) act.spans[i].classList.toggle('on', t >= act.words[i][1] - 0.04);
     const total = act.el && Number.isFinite(act.el.duration) && act.el.duration > 0 ? act.el.duration : act.dur;
     railEl.children[act.n]?.lastChild.style.setProperty('--p', Math.min(1, t / Math.max(total, 0.1)).toFixed(3));
@@ -527,6 +596,26 @@ btnNew.addEventListener('click', async () => {
   input.focus();
 });
 
+btnPause.addEventListener('click', togglePause);
+btnBoard.addEventListener('click', () => { boardEl.hidden = !boardEl.hidden; store.set('board', boardEl.hidden ? '0' : '1'); });
+btnRate.addEventListener('click', () => {
+  S.rate = { 1: 1.25, 1.25: 0.85, 0.85: 1 }[S.rate] || 1;
+  store.set('rate', String(S.rate));
+  renderRate();
+});
+btnSubs.addEventListener('click', () => { S.subs = !S.subs; store.set('subs', S.subs ? '1' : '0'); renderSubs(); });
+railEl.addEventListener('click', e => {
+  const li = e.target.closest('li');
+  if (li) player.seek([...railEl.children].indexOf(li));
+});
+// Пробел — пауза, стрелки — шаг назад и вперёд (когда курсор не в строке вопроса)
+document.addEventListener('keydown', e => {
+  if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.altKey || e.ctrlKey || e.metaKey) return;
+  if (e.code === 'Space') { e.preventDefault(); togglePause(); }
+  else if (e.code === 'ArrowRight' && player.beats.length) { e.preventDefault(); player.seek(Math.min(player.beats.length - 1, player.at + 1)); }
+  else if (e.code === 'ArrowLeft' && player.beats.length) { e.preventDefault(); player.seek(Math.max(0, player.at - (player.active ? 1 : 2))); }
+});
+
 btnCam.addEventListener('click', () => {
   S.cam = { soft: 'light', light: 'cinema', cinema: 'soft' }[S.cam] || 'soft';
   store.set('cam', S.cam);
@@ -580,7 +669,7 @@ document.addEventListener('keydown', e => {
   if (e.key === '/' && document.activeElement !== input) { e.preventDefault(); input.focus(); }
 });
 
-renderCam(); renderSearch(); renderMute(); renderCrumbs();
+renderCam(); renderSearch(); renderMute(); renderCrumbs(); renderRate(); renderSubs();
 
 warm();                                                       // страница открылась — модель прогревается (защищённым запросом)
 fetch('/api/state').then(r => r.json()).then(st => {

@@ -263,6 +263,38 @@ button { font: inherit; color: inherit; cursor: pointer; }
   stroke-linecap: round;
   stroke-linejoin: round;
 }
+.tool.txt { font: 650 11.5px/1 var(--mono, ui-monospace, monospace); letter-spacing: 0.02em; }
+.tool.txt.off { color: var(--dim); text-decoration: line-through; }
+.tool .pl { display: none; }
+.tool.paused .pz { display: none; }
+.tool.paused .pl { display: inline; fill: currentColor; }
+.tool.paused { color: var(--accent); }
+.rail li { pointer-events: auto; cursor: pointer; }
+.subs.off { visibility: hidden; }
+
+/* Конспект: слайды ответа и тезисы шагов — по клику показ идёт с этого места */
+.board {
+  position: absolute;
+  right: 2cqw;
+  top: 7.5cqw;
+  max-height: calc(100% - 9.5cqw);
+  width: min(30cqw, 320px);
+  overflow: auto;
+  padding: 1.2cqw 1.3cqw;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--glass);
+  backdrop-filter: blur(8px);
+  font-size: clamp(11px, 1.15cqw, 14px);
+}
+.board[hidden] { display: none; }
+.board h3 { margin: 0 0 0.6em; font-size: 0.82em; font-weight: 650; letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted); display: flex; justify-content: space-between; }
+.board h3 button { border: 0; background: none; color: var(--muted); font: inherit; cursor: pointer; }
+.board section { margin: 0 0 0.9em; }
+.board section > b { display: block; font-size: 0.78em; font-weight: 600; color: var(--dim); margin-bottom: 0.25em; }
+.board ol { margin: 0; padding-left: 1.3em; }
+.board li { margin: 0.15em 0; color: var(--text); cursor: pointer; }
+.board li:hover { color: var(--sand); }
 .tool .off { display: none; }
 .tool.muted .wave { display: none; }
 .tool.muted .off { display: inline; }

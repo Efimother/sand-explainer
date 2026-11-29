@@ -184,7 +184,7 @@ export async function prepareSvg(text) {
 /** Часть SVG → описание части сценки в общем формате (тот же, что у сценок из JSON). */
 export function toPart(p, idx) {
   const a = p.attrs, out = { id: a.id || 'p' + idx };
-  for (const k of ['dx', 'dy', 'rot', 'scale', 'repeat', 'z', 'alpha']) if (a[k] != null) out[k] = a[k];
+  for (const k of ['dx', 'dy', 'rot', 'scale', 'repeat', 'z', 'alpha', 'label']) if (a[k] != null) out[k] = a[k];
   if (a.pivot) out.pivot = nums(a.pivot);
   if (p.kind === 'emit') {
     return { ...out, t: 'emit', from: nums(a.from), v: nums(a.v), spread: +a.spread || 0, g: +a.g || 0, life: +a.life || 1.5, floor: a.floor != null ? +a.floor : undefined, n: +a.n || 500, fade: a.fade != null ? +a.fade : undefined, depth: a.depth != null ? +a.depth : undefined };

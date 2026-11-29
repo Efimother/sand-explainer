@@ -300,7 +300,12 @@ export function buildElement(el, resolve, free = () => true, pathClear = () => t
     if (el.fill) fill(geo, x - r, y - r, x + r, y + r, { b: 0.5, inside: (px, py) => (px - x) ** 2 + (py - y) ** 2 < (r - 0.3) ** 2 });
     let extra = 0;
     if (node) {
-      geo.label(x, y, String(el.num ?? ''), 'num', { d: 0.2 });
+      if (el.broken) {                                              // сломанный шаг — крест поверх узла
+        const q = r * 0.95;
+        stroke(geo, [[x - q, y - q], [x + q, y + q]], { step: 0.16, rows: 3, jitter: 0.08, d0: 0.6, dAlong: 0.25 });
+        stroke(geo, [[x + q, y - q], [x - q, y + q]], { step: 0.16, rows: 3, jitter: 0.08, d0: 0.85, dAlong: 0.25 });
+      }
+      geo.label(x, y, el.broken ? '' : String(el.num ?? ''), 'num', { d: 0.2 });
       if (el.side === 'r') {         // подписи справа — для вертикальной цепочки
         let lw = 0;
         if (label) lw = geo.label(x + r + 1.4, y - (sub ? 0.85 : 0), label, 'name', { anchor: 'l', fit: sideFit });
@@ -596,6 +601,13 @@ export function buildElement(el, resolve, free = () => true, pathClear = () => t
     const [bx0, by0, bx1, by1] = F.box.map((v, i) => (i % 2 ? M.oy : M.ox) + v * M.k);
     extent = Math.max(bx1 - bx0, by1 - by0) / 2;
     bounds = rectB((bx0 + bx1) / 2, (by0 + by1) / 2, (bx1 - bx0) / 2 + 0.5, (by1 - by0) / 2 + 0.5);
+    if (label) {
+      // выноска (data-label у части рисунка): подпись снаружи, со стороны, где часть ближе к краю рисунка, и короткая линия к ней
+      const right = (bx0 + bx1) / 2 > M.ox + 53 * M.k, cy = (by0 + by1) / 2;   // часть по центру — подпись слева
+      const ex = right ? bx1 + 0.4 : bx0 - 0.4, lx = right ? ex + 2.4 : ex - 2.4;
+      if (!el._anim) stroke(geo, [[ex, cy], [lx, cy]], { step: 0.2, rows: 1, jitter: 0.04, b: 0.75, d0: 0.5, dSpread: 0.2 });
+      geo.label(right ? lx + 0.5 : lx - 0.5, cy, label, 'sub', { anchor: right ? 'l' : 'r', d: 0.6, fit: 16 });
+    }
 
   } else if (t === 'emit') {
     // Излучатель сценки: вода, дождь, дым, пыль, искры. Все числа уже в единицах экрана (см. Scene._sceneParts).
@@ -639,21 +651,49 @@ export function buildElement(el, resolve, free = () => true, pathClear = () => t
 
   } else if (t === 'chart') {
     // График по точкам: оси сами подстраиваются под данные. points: [[x, y], …] или [[x, y, "подпись"], …].
-    const raw = (Array.isArray(el.points) ? el.points : []).map((p, i) => (Array.isArray(p) ? { x: +p[0], y: +p[1], tag: str(p[2]) } : { x: i, y: +p, tag: '' }))
+    // Несколько линий (series: [{ label, points }]) — например, цены и зарплата; разрыв между первыми двумя заштрихован.
+    const toPts = arr => (Array.isArray(arr) ? arr : []).map((p, i) => (Array.isArray(p) ? { x: +p[0], y: +p[1], tag: str(p[2]) } : { x: i, y: +p, tag: '' }))
       .filter(p => Number.isFinite(p.x) && Number.isFinite(p.y)).sort((a, b) => a.x - b.x).slice(0, 12);
-    if (raw.length < 2) return null;
+    const series = (Array.isArray(el.series) && el.series.length ? el.series.slice(0, 3).map(s => ({ label: str(s?.label), pts: toPts(s?.points) })) : [{ label: '', pts: toPts(el.points) }])
+      .filter(s => s.pts.length >= 2);
+    if (!series.length) return null;
+    const all = series.flatMap(s => s.pts);
     const w = BW ? BW - 7 : clamp(num(el.w, 40), 14, 90), h = BW ? BH - 9 : clamp(num(el.h, 22), 10, 44);
-    const ox = x - w / 2 + 1, oy = y + h / 2 - 1, pw = w - 4, ph = h - 4;
-    const xa = raw[0].x, xb = raw[raw.length - 1].x, ya = Math.min(0, ...raw.map(p => p.y)), yb = Math.max(...raw.map(p => p.y), ya + 1e-9);
-    const P = raw.map(p => [ox + (xb > xa ? (p.x - xa) / (xb - xa) : 0.5) * pw, oy - (p.y - ya) / (yb - ya) * ph]);
+    const ox = x - w / 2 + 1, oy = y + h / 2 - 1, pw = w - 4 - (series.length > 1 ? 7 : 0), ph = h - 4;
+    const vmin = Math.min(...all.map(p => p.y)), vmax = Math.max(...all.map(p => p.y));
+    // У линий ноль на оси не обязателен (в отличие от столбиков): значения далеко от нуля (индексы, цены) — ось чуть ниже
+    // минимума, иначе разницы не видно. Но размах не меньше 10% от максимума: рост со 100 до 101 не должен занимать всю высоту.
+    const span = Math.max(vmax - vmin, Math.abs(vmax) * 0.1, 1e-9);
+    const cut = el.zero !== true && (el.zero === false || (vmin > 0 && vmin > span * 1.5));
+    const ya = cut ? vmin - span * 0.25 : Math.min(0, vmin);
+    const xa = Math.min(...all.map(p => p.x)), xb = Math.max(...all.map(p => p.x)), yb = Math.max(vmax, ya + span * 0.25, ya + 1e-9);
+    if (cut) {                                                       // ось не с нуля — подписываем, откуда и докуда
+      const f = v => new Intl.NumberFormat('ru-RU', { maximumFractionDigits: span < 10 ? 1 : 0 }).format(v);
+      geo.label(x - w / 2, y + h / 2 - 1, f(ya), 'sub', { anchor: 'r', d: 0.4 });
+      geo.label(x - w / 2, y + h / 2 - 1 - (vmax - ya) / (yb - ya) * (h - 4), f(vmax), 'sub', { anchor: 'r', d: 0.4 });
+    }
+    const X = v => ox + (xb > xa ? (v - xa) / (xb - xa) : 0.5) * pw, Y = v => oy - (v - ya) / (yb - ya) * ph;
     stroke(geo, [[ox, oy], [ox + w - 1, oy]], { dAlong: 0.3, dSpread: 0.1, rows: 2, jitter: 0.09, b: 0.75 });
     stroke(geo, [[ox, oy], [ox, oy - h + 1]], { dAlong: 0.3, dSpread: 0.1, rows: 2, jitter: 0.09, b: 0.75 });
     arrowHead(geo, { x: ox + w - 1, y: oy }, 1, 0, 0.3, 1.7);
     arrowHead(geo, { x: ox, y: oy - h + 1 }, 0, -1, 0.3, 1.7);
-    stroke(geo, P, { d0: 0.35, dAlong: 0.8, dSpread: 0.08, rows: 3, jitter: 0.14 });
-    P.forEach((p, i) => {
-      fill(geo, p[0] - 0.7, p[1] - 0.7, p[0] + 0.7, p[1] + 0.7, { step: 0.26, b: 1, inside: (a, b) => (a - p[0]) ** 2 + (b - p[1]) ** 2 < 0.49, delayAt: () => 0.4 + i / P.length * 0.8 });
-      if (raw[i].tag) geo.label(p[0], p[1] - 1.7, raw[i].tag, 'sub', { d: 0.5 + i / P.length * 0.8 });
+    if (series.length >= 2) {
+      // разрыв между линиями: редкий песок, проступает после того, как прорисованы обе
+      const at = (pts, v) => { for (let i = 1; i < pts.length; i++) if (v <= pts[i].x) { const a = pts[i - 1], b = pts[i], f = b.x > a.x ? (v - a.x) / (b.x - a.x) : 0; return a.y + (b.y - a.y) * f; } return pts[pts.length - 1].y; };
+      const A = series[0].pts, B = series[1].pts, lo = Math.max(A[0].x, B[0].x), hi = Math.min(A[A.length - 1].x, B[B.length - 1].x);
+      for (let sx = X(lo); sx <= X(hi); sx += 0.7) {
+        const v = xa + (sx - ox) / pw * (xb - xa), y1 = Y(at(A, v)), y2 = Y(at(B, v));
+        for (let sy = Math.min(y1, y2) + 0.6; sy < Math.max(y1, y2) - 0.6; sy += 0.9) geo.dot(sx + (Math.random() - 0.5) * 0.5, sy + (Math.random() - 0.5) * 0.5, 0.35, 1.3 + Math.random() * 0.4, 0.85);
+      }
+    }
+    series.forEach((s, k) => {
+      const P = s.pts.map(p => [X(p.x), Y(p.y)]);
+      stroke(geo, P, { d0: 0.35 + k * 0.3, dAlong: 0.8, dSpread: 0.08, rows: k ? 2 : 3, jitter: 0.14, dash: k === 1 ? [0.9, 0.6] : null });
+      P.forEach((p, i) => {
+        fill(geo, p[0] - 0.7, p[1] - 0.7, p[0] + 0.7, p[1] + 0.7, { step: 0.26, b: 1, inside: (a, b) => (a - p[0]) ** 2 + (b - p[1]) ** 2 < 0.49, delayAt: () => 0.4 + k * 0.3 + i / P.length * 0.8 });
+        if (s.pts[i].tag) geo.label(p[0], p[1] - 1.7, s.pts[i].tag, 'sub', { d: 0.5 + k * 0.3 + i / P.length * 0.8 });
+      });
+      if (s.label) geo.label(P[P.length - 1][0] + 1.3, P[P.length - 1][1], s.label, 'sub', { anchor: 'l', d: 1.2 + k * 0.3, fit: 9 });
     });
     if (str(el.xlabel)) geo.label(ox + w - 1, oy + 1.6, el.xlabel, 'sub', { anchor: 'r', d: 0.4 });
     if (str(el.ylabel)) geo.label(ox + 1.2, oy - h + 0.2, el.ylabel, 'sub', { anchor: 'l', d: 0.4 });
@@ -722,6 +762,165 @@ export function buildElement(el, resolve, free = () => true, pathClear = () => t
     if (sub) geo.label(x, capY + 2, sub, 'sub', { d: 0.5, fit: W });
     bounds = rectB(x, y, W / 2 + 0.8, (rowsN * cell) / 2 + 3);
 
+  } else if (t === 'stack') {
+    // Доли целого во времени: столбик на каждый момент, внутри — части (проценты и долг в платеже по годам).
+    // Над столбиком — доля первой части; плотный песок — первая часть, редкий — остальные.
+    const parts = (Array.isArray(el.parts) ? el.parts : []).map(str).filter(Boolean).slice(0, 3);
+    const items = (Array.isArray(el.items) ? el.items : []).map(it => (Array.isArray(it)
+      ? { label: str(it[0]), v: (Array.isArray(it[1]) ? it[1] : it.slice(1)).map(Number) }
+      : { label: str(it?.label), v: (Array.isArray(it?.values) ? it.values : []).map(Number) }))
+      .filter(it => it.v.length && it.v.every(Number.isFinite)).slice(0, 8);
+    if (!items.length) return null;
+    const w = BW ? BW - 5 : clamp(num(el.w, 40), 14, 90), h = BW ? BH - 5 : clamp(num(el.h, 22), 10, 40);
+    const legend = parts.length ? 2.4 : 0, left = x - w / 2, base = y + h / 2 - 2.2, slot = w / items.length, bw = Math.min(7, slot * 0.6);
+    const totals = items.map(it => it.v.reduce((s, v) => s + Math.max(0, v), 0)), max = Math.max(...totals, 1e-9), room = h - 5 - legend;
+    const share = !!el.share || parts.length > 0;                  // доли: все столбики одной высоты, важна пропорция
+    const dens = [0.95, 0.34, 0.16], j0 = it => (Number.isFinite(it.v[0]) ? Math.max(0, it.v[0]) : null);
+    stroke(geo, [[left, base], [left + w, base]], { step: 0.3, rows: 2, jitter: 0.07, b: 0.7 });
+    items.forEach((it, i) => {
+      const cx = left + slot * (i + 0.5), H = share ? room : Math.max(0.5, totals[i] / max * room);
+      let top = base;
+      it.v.forEach((v, j) => {
+        const seg = Math.max(0, v) / (totals[i] || 1) * H, y0 = top - seg, dl = (px, py) => i * 0.14 + (base - py) / room * 0.7;
+        // первая часть — сплошной песок; остальные — контур с редким песком внутри: так части не сливаются
+        if (!j) fill(geo, cx - bw / 2, y0, cx + bw / 2, top, { step: 0.38, b: dens[0], size: 1, delayAt: dl });
+        else if (seg > 0.3) {
+          stroke(geo, [[cx - bw / 2, top], [cx - bw / 2, y0], [cx + bw / 2, y0], [cx + bw / 2, top]], { step: 0.22, rows: 1, jitter: 0.05, b: 0.8, d0: i * 0.14 + 0.3, dAlong: 0.4, dSpread: 0.15 });
+          fill(geo, cx - bw / 2 + 0.5, y0 + 0.5, cx + bw / 2 - 0.5, top - 0.3, { step: j > 1 ? 1.6 : 1.1, b: dens[j] ?? 0.16, size: 0.85, delayAt: dl });
+        }
+        top = y0;
+      });
+      // доля первой части — внутри её сплошного сегмента (или над ним, если сегмент низкий); много столбиков — подписи только у крайних
+      const showVal = items.length <= 8 || i === 0 || i === items.length - 1;
+      if (j0(it) !== null && showVal) {
+        const firstH = j0(it) / (totals[i] || 1) * H, txt = share ? Math.round(j0(it) / (totals[i] || 1) * 100) + '%' : str(totals[i]).replace('.', ',') + str(el.unit);
+        geo.label(cx, share && firstH > 3.2 ? base - firstH / 2 : (share ? base - firstH - 1.35 : top - 1.35), txt, 'val', { d: 0.5 + i * 0.14 });
+      }
+      if (it.label) geo.label(cx, base + 1.55, it.label, 'sub', { d: 0.2 + i * 0.1, fit: slot - 0.6 });
+    });
+    // подписи частей: образец плотности и название
+    let lx = left;
+    parts.forEach((p, j) => {
+      const ly = y - h / 2 + 0.9;
+      if (!j) fill(geo, lx, ly - 0.7, lx + 1.4, ly + 0.7, { step: 0.35, b: dens[0], size: 1, delayAt: () => 0.3 });
+      else stroke(geo, roundRect(lx, ly - 0.7, 1.4, 1.4, 0.2), { step: 0.2, rows: 1, jitter: 0.04, b: 0.8, d0: 0.3 });
+      lx += 2 + geo.label(lx + 2, ly, p, 'sub', { anchor: 'l', d: 0.35, fit: w / parts.length - 3 }) + 2;
+    });
+    if (label) geo.label(x, y - h / 2 - 1.4, label, 'zone', { d: 0.2 });
+    bounds = rectB(x, y, w / 2 + 0.8, h / 2 + 0.8);
+
+  } else if (t === 'net') {
+    // Сеть узлов и связей: слои (нейросеть — каждый узел слоя связан с каждым следующего) или граф (узлы по кругу, связи списком).
+    const w = BW ? BW - 4 : clamp(num(el.w, 40), 16, 90), h = BW ? BH - 6 : clamp(num(el.h, 24), 10, 44);
+    const nodes = [], edges = [];
+    if (Array.isArray(el.layers)) {
+      const L = el.layers.map(l => (l && typeof l === 'object' ? { n: Math.round(clamp(num(l.n, 3), 1, 7)), label: str(l.label) } : { n: Math.round(clamp(num(l, 3), 1, 7)), label: '' })).slice(0, 6);
+      L.forEach((l, li) => {
+        const cx = x - w / 2 + 2 + (L.length > 1 ? li / (L.length - 1) : 0.5) * (w - 4), step = Math.min(4.4, (h - 5) / l.n);
+        for (let k = 0; k < l.n; k++) nodes.push({ x: cx, y: y - 1.2 + (k - (l.n - 1) / 2) * step, layer: li, id: `${li}.${k}` });
+        if (l.label) geo.label(cx, y + h / 2 - 0.6, l.label, 'sub', { d: 0.3 + li * 0.2, fit: w / L.length - 0.5 });
+      });
+      for (const a of nodes) for (const b of nodes) if (b.layer === a.layer + 1) edges.push([a, b]);
+    } else if (Array.isArray(el.nodes)) {
+      const N = el.nodes.map(n => (n && typeof n === 'object' ? { id: str(n.id ?? n.label), label: str(n.label ?? n.id) } : { id: str(n), label: str(n) })).filter(n => n.id).slice(0, 8);
+      const R = Math.min(w / 2 - 4, (h - 6) / 2 / 0.7);
+      N.forEach((n, i) => { const a = -Math.PI / 2 + i / N.length * 2 * Math.PI; nodes.push({ ...n, x: x + Math.cos(a) * R, y: y - 1 + Math.sin(a) * R * 0.7 }); });
+      const byId = new Map(nodes.map(n => [n.id, n]));
+      for (const l of Array.isArray(el.links) ? el.links : []) {
+        const a = byId.get(str(Array.isArray(l) ? l[0] : l?.from)), b = byId.get(str(Array.isArray(l) ? l[1] : l?.to));
+        if (a && b && a !== b) edges.push([a, b]);
+      }
+    }
+    if (!nodes.length) return null;
+    const r = 1.05, many = edges.length > 24;
+    edges.forEach(([a, b], k) => {
+      const dx = b.x - a.x, dy = b.y - a.y, L = Math.hypot(dx, dy) || 1, ux = dx / L, uy = dy / L;
+      stroke(geo, [[a.x + ux * r, a.y + uy * r], [b.x - ux * r, b.y - uy * r]], { step: many ? 0.7 : 0.4, rows: 1, jitter: 0.05, b: many ? 0.4 : 0.6, d0: 0.5 + (a.layer ?? 0) * 0.25, dAlong: 0.25, dSpread: 0.2, size: 0.85 });
+    });
+    nodes.forEach((n, k) => {
+      const d = (n.layer ?? k) * 0.25;
+      stroke(geo, circlePoly(n.x, n.y, r), { step: 0.18, rows: 2, jitter: 0.06, d0: d, dSpread: 0.2 });
+      fill(geo, n.x - r, n.y - r, n.x + r, n.y + r, { step: 0.32, b: 0.7, inside: (px, py) => (px - n.x) ** 2 + (py - n.y) ** 2 < (r - 0.25) ** 2, delayAt: () => d + 0.15 });
+      if (n.label && n.layer == null) geo.label(n.x, n.y + r + 1.25, n.label, 'sub', { d: d + 0.3, fit: 14 });
+    });
+    if (label) geo.label(x, y - h / 2 - 0.9, label, 'zone', { d: 0.2 });
+    bounds = rectB(x, y, w / 2 + 0.8, h / 2 + 0.8);
+
+  } else if (t === 'scale') {
+    // Масштаб в размер: кружки, диаметры которых пропорциональны настоящим размерам (вирус, бактерия, клетка).
+    // Самое мелкое может стать точкой — это и есть урок; над ними — «в N раз».
+    const items = (Array.isArray(el.items) ? el.items : []).map(it => (Array.isArray(it)
+      ? { label: str(it[0]), v: +it[1], txt: str(it[2]) } : { label: str(it?.label), v: +it?.value, txt: str(it?.text ?? it?.sub) }))
+      .filter(it => Number.isFinite(it.v) && it.v > 0).slice(0, 4).sort((a, b) => a.v - b.v);
+    if (!items.length) return null;
+    const w = BW ? BW - 4 : clamp(num(el.w, 44), 16, 90), h = BW ? BH - 6 : clamp(num(el.h, 26), 10, 44);
+    const vmax = items[items.length - 1].v, base = y + h / 2 - 4.2;
+    // Длины (мкм, км) — честный масштабный рисунок: диаметр ∝ размеру. Количества (деньги, штуки) — площадь ∝ значению,
+    // иначе разница в 10 раз выглядит как в 100 (lie factor по Тафти).
+    const LEN = /(^|[\s\d])(нм|мкм|µm|мм|см|м|км|nm|um|mm|cm|m|km|световых лет|св\. лет|а\.е\.)(?![a-zа-яё])/i;
+    const length = el.kind ? str(el.kind).toLowerCase() === 'length' : LEN.test(str(el.unit)) || items.some(it => LEN.test(it.txt));
+    let D = items.map(it => (length ? it.v / vmax : Math.sqrt(it.v / vmax)) * Math.min(h - 6.5, w * 0.55));
+    const capW = items.map(it => Math.max(measure(it.label, 'name'), measure(it.txt || (str(it.v) + str(el.unit)), 'sub')));
+    const gaps = items.slice(1).map((_, i) => Math.max(2.5, (capW[i] + capW[i + 1]) / 2 + 2.2 - (D[i] + D[i + 1]) / 2));
+    const room = w - gaps.reduce((s, g) => s + g, 0), sum = D.reduce((s, d) => s + d, 0);
+    if (sum > room) D = D.map(d => d * room / sum);                // всё вместе не влезает — уменьшаем все одинаково, пропорция та же
+    let cx = x - (D.reduce((s, d) => s + d, 0) + gaps.reduce((s, g) => s + g, 0)) / 2;
+    items.forEach((it, i) => {
+      const r = Math.max(0.25, D[i] / 2), ccx = cx + r, ccy = base - r, dl = i * 0.35;
+      if (r < 0.9) fill(geo, ccx - 0.6, ccy - 0.6, ccx + 0.6, ccy + 0.6, { step: 0.22, b: 1, inside: (px, py) => (px - ccx) ** 2 + (py - ccy) ** 2 < 0.36, delayAt: () => dl });
+      else {
+        stroke(geo, circlePoly(ccx, ccy, r), { d0: dl, dAlong: 0.35, rows: 3 });
+        fill(geo, ccx - r, ccy - r, ccx + r, ccy + r, { step: 0.6, b: 0.28, inside: (px, py) => (px - ccx) ** 2 + (py - ccy) ** 2 < (r - 0.4) ** 2, delayAt: () => dl + 0.3 + Math.random() * 0.3 });
+      }
+      geo.label(ccx, base + 1.5, it.label, 'name', { d: dl + 0.3, fit: capW[i] + 1 });
+      geo.label(ccx, base + 3.2, it.txt || (str(it.v).replace('.', ',') + str(el.unit)), 'sub', { d: dl + 0.4, fit: capW[i] + 1 });
+      cx += D[i] + (gaps[i] || 0);
+    });
+    const ratio = vmax / items[0].v;
+    if (items.length > 1 && ratio >= 3 && el.ratio !== false) geo.label(x, y - h / 2 + 0.6, `разница в ${new Intl.NumberFormat('ru-RU').format(Math.round(ratio))} раз`, 'sub', { d: 0.9 });
+    if (label) geo.label(x, y - h / 2 - 1.2, label, 'zone', { d: 0.2 });
+    bounds = rectB(x, y, w / 2 + 0.8, h / 2 + 0.8);
+
+  } else if (t === 'nest') {
+    // Вложенность: что внутри чего — рамки одна в другой (клетка → ядро → ДНК), подпись — в левом верхнем углу своей рамки.
+    const items = (Array.isArray(el.items) ? el.items : []).map(it => (it && typeof it === 'object' ? { label: str(it.label), sub: str(it.sub) } : { label: str(it), sub: '' })).filter(it => it.label).slice(0, 4);
+    if (!items.length) return null;
+    const w = BW ? BW - 3 : clamp(num(el.w, 40), 16, 90), h = BW ? BH - 3 : clamp(num(el.h, 26), 10, 44), n = items.length;
+    const padX = Math.min(6, w / (2 * n + 1.5)), padY = Math.min(4.6, h / (2 * n + 1.2));
+    items.forEach((it, i) => {
+      const ww = w - 2 * padX * i, hh = h - 2 * padY * i, x0 = x - ww / 2, y0 = y - hh / 2, dl = i * 0.4, inner = i === n - 1;
+      stroke(geo, roundRect(x0, y0, ww, hh, Math.min(2.4, hh / 4)), { d0: dl, dAlong: 0.4, rows: inner ? 3 : 2, b: inner ? 1 : 0.8 });
+      if (inner) {
+        fill(geo, x0, y0, x0 + ww, y0 + hh, { step: 0.6, b: 0.3, inside: (px, py) => px > x0 + 0.5 && px < x0 + ww - 0.5 && py > y0 + 0.5 && py < y0 + hh - 0.5, delayAt: () => dl + 0.3 + Math.random() * 0.3 });
+        geo.label(x, y - (it.sub ? 0.8 : 0), it.label, 'name', { d: dl + 0.4, fit: ww - 1.5 });
+        if (it.sub) geo.label(x, y + 1.2, it.sub, 'sub', { d: dl + 0.5, fit: ww - 1.5 });
+      } else {
+        geo.label(x0 + 1.2, y0 + Math.min(1.7, padY * 0.42), it.label, 'name', { anchor: 'l', d: dl + 0.3, fit: ww - 2.4 });
+        if (it.sub && padY > 3.6) geo.label(x0 + 1.2, y0 + padY * 0.42 + 1.5, it.sub, 'sub', { anchor: 'l', d: dl + 0.35, fit: ww - 2.4 });
+      }
+    });
+    if (label) geo.label(x, y - h / 2 - 1.2, label, 'zone', { d: 0.1 });
+    bounds = rectB(x, y, w / 2 + 0.8, h / 2 + 0.8);
+
+  } else if (t === 'table') {
+    // Таблица признаков: строки — признаки, колонки — то, что сравниваем. Сетка — песком, текст — надписями.
+    const cols = (Array.isArray(el.cols) ? el.cols : []).map(str).slice(0, 3);
+    const rowsT = (Array.isArray(el.rows) ? el.rows : []).filter(Array.isArray).map(r => r.map(str)).slice(0, 5);
+    if (!cols.length || !rowsT.length) return null;
+    const w = BW ? BW - 3 : clamp(num(el.w, 50), 20, 90), h = BW ? BH - 4 : clamp(num(el.h, 24), 10, 44);
+    const nr = rowsT.length + 1, keyW = w * 0.32, cw = (w - keyW) / cols.length, rh = Math.min(4.4, h / nr);
+    const x0 = x - w / 2, y0 = y - nr * rh / 2;
+    stroke(geo, [[x0, y0 + rh], [x0 + w, y0 + rh]], { step: 0.25, rows: 2, jitter: 0.06, b: 0.9, dAlong: 0.4 });
+    for (let i = 2; i < nr; i++) stroke(geo, [[x0, y0 + rh * i], [x0 + w, y0 + rh * i]], { step: 0.35, rows: 1, jitter: 0.05, b: 0.4, d0: 0.2 + i * 0.1, dAlong: 0.3 });
+    for (let j = 0; j < cols.length; j++) stroke(geo, [[x0 + keyW + cw * j, y0 + 0.4], [x0 + keyW + cw * j, y0 + nr * rh - 0.4]], { step: 0.35, rows: 1, jitter: 0.05, b: 0.5, d0: 0.3, dAlong: 0.3 });
+    cols.forEach((c, j) => geo.label(x0 + keyW + cw * (j + 0.5), y0 + rh / 2, c, 'name', { d: 0.3 + j * 0.1, fit: cw - 1 }));
+    rowsT.forEach((r, i) => {
+      geo.label(x0 + 0.6, y0 + rh * (i + 1.5), r[0] || '', 'sub', { anchor: 'l', d: 0.5 + i * 0.15, fit: keyW - 1 });
+      cols.forEach((_, j) => geo.label(x0 + keyW + cw * (j + 0.5), y0 + rh * (i + 1.5), r[j + 1] || '', 'row', { d: 0.55 + i * 0.15 + j * 0.05, fit: cw - 1 }));
+    });
+    if (label) geo.label(x, y0 - 1.3, label, 'zone', { d: 0.1 });
+    bounds = rectB(x, y, w / 2 + 0.8, Math.max(h, nr * rh) / 2 + 0.8);
+
   } else if (t === 'axes') {
     // Оси графика. x,y — центр области; начало координат — её левый нижний угол.
     const w = clamp(num(el.w, 50), 14, 90), h = clamp(num(el.h, 26), 10, 44);
@@ -777,7 +976,9 @@ export function buildElement(el, resolve, free = () => true, pathClear = () => t
 function assembly(type, built) {
   if (built.link || type === 'path' || type === 'axes' || type === 'chart' || type === 'orbitring') return 'trace';   // прорисовывается вдоль линии
   if (type === 'bars' || type === 'levels' || type === 'pictogram') return 'pour';
-  if (type === 'venn') return 'trace';                                    // насыпается
+  if (type === 'venn' || type === 'net' || type === 'nest' || type === 'table') return 'trace';   // прорисовывается
+  if (type === 'stack') return 'pour';
+  if (type === 'scale') return 'swirl';
   if (type === 'pic') return pick(['rise', 'swirl', 'sweep', 'pour']);
   if (type === 'solid' || type === 'param' || type === 'swarm') return pick(['swirl', 'swirl', 'rise']);
   if (type === 'circle' || type === 'node') return pick(['swirl', 'rise']);
@@ -795,7 +996,7 @@ const LINKS = ['arrow', 'line', 'flow'];
 const typeOf = e => str(e.t || e.type).toLowerCase();
 const isLink = e => LINKS.includes(typeOf(e));
 const COLS = 4, GX0 = 4, CW = 23, GY0 = 7, GYM = 29.5, GY1 = 52;
-const PLACED = ['levels', 'venn', 'pictogram', 'pic', 'icon', 'box', 'card', 'circle', 'text', 'solid', 'param', 'swarm', 'bars', 'chart', 'steps', 'scene'];
+const PLACED = ['levels', 'venn', 'pictogram', 'pic', 'icon', 'box', 'card', 'circle', 'text', 'solid', 'param', 'swarm', 'bars', 'chart', 'steps', 'scene', 'stack', 'net', 'scale', 'nest', 'table'];
 const CAPTIONED = ['pic', 'icon', 'circle', 'solid', 'param', 'swarm'];     // под ними подписи — сам объект чуть выше центра ячейки
 const _fv = new Float32Array(3);
 
@@ -814,8 +1015,9 @@ function wantCell(el, type, layout = null) {
   if (type === 'steps') {
     if (str(el.dir).toLowerCase().startsWith('v')) { tall = true; span ||= 2; }
     else span = Math.max(span, clamp(Math.ceil(items * 11 / CW), 2, COLS));
-  } else if (type === 'bars') span = Math.max(span, clamp(Math.ceil(items * 5.5 / CW), 2, COLS));
-  else if (type === 'chart') span = Math.max(span, 2);
+  } else if (type === 'bars' || type === 'stack') span = Math.max(span, clamp(Math.ceil(items * 5.5 / CW), 2, COLS));
+  else if (type === 'chart' || type === 'net' || type === 'scale' || type === 'table') span = Math.max(span, 2);
+  else if (type === 'nest') { span = Math.max(span, 2); tall = true; }
   else if (type === 'text') {
     const kind = 't-' + (['s', 'm', 'l', 'xl'].includes(el.size) ? el.size : 'm');
     span = Math.max(span, clamp(Math.ceil((measure(str(el.text ?? el.label).replace(/\\n/g, '\n'), kind) * 0.85 + 2) / CW), 1, COLS));
@@ -1021,7 +1223,7 @@ export class Scene {
           if (S.sx) { anim.fsx = t => S.sx(t); anim.fsy = t => S.sy(t); }
           if (!pv && S.pivot) { base._px = MX(S.pivot[0]); base._py = MY(S.pivot[1]); }
           if (Object.keys(anim).length) base._anim = anim;
-          out.push({ ...base, t: 'sraster', _form: p.form, _m: { ox, oy, k } });
+          out.push({ ...base, t: 'sraster', label: str(p.label).slice(0, 24), _form: p.form, _m: { ox, oy, k } });
         } else if (type === 'emit') {
           const f = arr(p.from, 4) || (arr(p.from, 2) ? [p.from[0], p.from[1], p.from[0], p.from[1]].map(Number) : null), v = arr(p.v, 2) || [0, 0];
           if (!f) continue;
@@ -1164,18 +1366,22 @@ export class Scene {
 
   /** Раскрывает цепочку шагов в узлы и стрелки внутри её места на экране. */
   _expand(el, id) {
-    const items = (Array.isArray(el.items) ? el.items : []).map(it => (typeof it === 'object' && it ? { label: str(it.label), sub: str(it.sub) } : { label: str(it), sub: '' })).filter(it => it.label).slice(0, 6);
+    const items = (Array.isArray(el.items) ? el.items : []).map(it => (typeof it === 'object' && it ? { label: str(it.label), sub: str(it.sub), broken: !!it.broken } : { label: str(it), sub: '', broken: false })).filter(it => it.label).slice(0, 6);
     if (items.length < 2) return null;
-    const vertical = str(el.dir).toLowerCase().startsWith('v');
+    // «поломка» в цепочке (подделанный блок, сорванный шаг): шаг перечёркнут, связи после него — пунктиром
+    const brokenAt = Number.isFinite(+el.broken) && +el.broken > 0 ? +el.broken : items.findIndex(it => it.broken) + 1;
+    if (brokenAt > 0 && items[brokenAt - 1]) items[brokenAt - 1].broken = true;
     const W = num(el._w, 70), H = num(el._h, 22), x = num(el.x, 50), y = num(el.y, 26);
+    // в ряд не помещаются (узкая ячейка) — столбиком, подписи справа
+    const vertical = str(el.dir).toLowerCase().startsWith('v') || ((W - 6) / items.length < 6.5 && H >= items.length * 5 + 8);
     const out = [];
     items.forEach((it, i) => {
       const f = i / (items.length - 1) - 0.5;
-      out.push({ id: `${id}.${i + 1}`, t: 'node', num: i + 1, label: it.label, sub: it.sub, side: vertical ? 'r' : '',
+      out.push({ id: `${id}.${i + 1}`, t: 'node', num: i + 1, label: it.label, sub: it.sub, side: vertical ? 'r' : '', broken: it.broken,
         _fit: vertical ? W - 9 : Math.max(8, (W - 6) / items.length - 1.5),
         x: vertical ? x - W / 2 + 4.5 : x + f * (W - Math.max(12, (W - 6) / items.length)), y: vertical ? y + f * (H - 12) : y - 3 });
     });
-    for (let i = 1; i < items.length; i++) out.push({ id: `${id}.${i}>`, t: 'arrow', from: `${id}.${i}`, to: `${id}.${i + 1}`, bend: 0 });
+    for (let i = 1; i < items.length; i++) out.push({ id: `${id}.${i}>`, t: 'arrow', from: `${id}.${i}`, to: `${id}.${i + 1}`, bend: 0, dashed: brokenAt > 0 && i >= brokenAt });
     return out;
   }
 
@@ -1477,6 +1683,11 @@ export class Scene {
       const gen = this._camGen, go = () => { if (gen === this._camGen) this._reveal(id); };
       if (lead + at <= 0.02) go(); else setTimeout(go, (lead + at) * 1000);
     }
+  }
+
+  /** Перемотка: о ком на этом слайде уже рассказали — сразу видны, без тени. */
+  markRevealed(ids) {
+    for (const id of ids || []) for (const p of this.groups.get(String(id).split('.')[0]) || [String(id)]) if (this.els.has(p)) this.revealed.add(p);
   }
 
   /** Вывести объект из тени, не трогая того, кто сейчас в свете. */
