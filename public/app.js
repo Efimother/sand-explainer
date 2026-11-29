@@ -163,7 +163,7 @@ class Player {
     if (a) { a.onended = null; a.onerror = null; try { a.pause(); } catch {} }
   }
 
-  onBeat(b) { this.beats[b.i] = b; preloadBeat(b); this.renderRail(); this.pump(); }
+  onBeat(b) { b._at = performance.now(); this.beats[b.i] = b; preloadBeat(b); this.renderRail(); this.pump(); }
 
   onAudio(a) {
     if (a.error) { this.audio[a.i] = { failed: true, error: a.error }; }
@@ -201,8 +201,7 @@ class Player {
     const b = this.beats[n];
     // поток закончился, а звука для кадра нет (сбой озвучки или обрыв ответа) — показываем с субтитрами по таймеру
     if (b && !this.audio[n] && this.streamDone) this.audio[n] = { failed: true };
-    const a = this.audio[n];
-    if (b && a) {
+    if (b) {
       if (!b._formsWaited && formsPending(b)) {
         b._formsWaited = true; this.waiting = true;
         const gen = this.gen, t0 = performance.now();
@@ -216,8 +215,8 @@ class Player {
   }
 
   play(n) {
-    const gen = this.gen, beat = this.beats[n], au = this.audio[n];
-    let words = au.words, dur = au.dur;
+    const gen = this.gen, beat = this.beats[n], au = this.audio[n] || null;
+    let words = au?.words, dur = au?.dur;
     if (!words?.length) {
       // без озвучки — прикидываем темп речи сами
       const ws = beat.say.split(/\s+/).filter(Boolean);
@@ -226,7 +225,7 @@ class Player {
       let t = 0;
       words = ws.map(w => { const d = (w.length + 1) / total * dur; const r = [w, t, t + d]; t += d; return r; });
     }
-    const act = { n, el: au.el || null, words, dur, started: performance.now(), spans: [] };
+    const act = { n, el: au?.el || null, words, dur, started: performance.now(), spans: [], pendingAudio: !au };
     let lead = 0;
     this.active = act;
 
@@ -241,15 +240,21 @@ class Player {
     lead = scene.applyBeat(beat, dur, words, this.precued === n) || 0;     // смысловая пауза: камера успевает к первому объекту фразы
     this.markRail(n, 0);
 
-    subsEl.textContent = '';
-    for (const w of words) { const s = document.createElement('span'); s.textContent = w[0] + ' '; subsEl.append(s); act.spans.push(s); }
-    subsEl.classList.add('show');
+    this.renderSubs(act);
 
     const end = () => { if (gen === this.gen && this.active === act) this.endBeat(act); };
     const timed = () => { act.el = null; act.started = performance.now(); if (n === 0) { markOnce('voice'); S.marks.timed = true; } this.later(end, dur * 1000 + 150); };
     act.started = performance.now() + lead * 1000;
     const voice = () => {
       if (gen !== this.gen || this.active !== act) return;
+      if (act.pendingAudio) {
+        const late = this.audio[n];
+        if (late) {
+          act.pendingAudio = false;
+          if (late.el) { act.el = late.el; if (late.words?.length) { act.words = late.words; act.dur = late.dur; this.renderSubs(act); } }
+        } else if (performance.now() - (beat._at || 0) < 1500) { this.later(voice, 120); return; }   // голос вот-вот будет
+        else act.pendingAudio = false;                                                                // не дождались — субтитры по таймеру
+      }
       if (act.el) {
         act.el.muted = S.muted;
         act.el.currentTime = 0;
@@ -262,6 +267,13 @@ class Player {
       }
     };
     if (lead > 0.02) this.later(voice, lead * 1000); else voice();
+  }
+
+  renderSubs(act) {
+    subsEl.textContent = '';
+    act.spans = [];
+    for (const w of act.words) { const s = document.createElement('span'); s.textContent = w[0] + ' '; subsEl.append(s); act.spans.push(s); }
+    subsEl.classList.add('show');
   }
 
   endBeat(act) {
@@ -361,6 +373,8 @@ async function ask(question) {
       case 'preload': loadIconByWord(ev.q); break;            // модель только назвала предмет — силуэт уже грузится
       case 'meta':
         S.crumbs.push(ev.title); renderCrumbs();
+        // раскадровка пришла (≈0,9 с) — песок взлетает стаей сразу: зритель видит движение, пока пишется первый кадр
+        if (!S.showing) { engine.setThinking(false); scene.beginAnswer(); markOnce('move'); }
         break;
       case 'beat': gotBeat = true; player.onBeat(ev); break;
       case 'scene-start':

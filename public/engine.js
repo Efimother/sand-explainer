@@ -24,12 +24,19 @@ export const THEMES = {
   },
 };
 
+// Таблица синусов на 8192 шага (точность ≈0,0004 — глазу незаметно): в горячем цикле по 24 000 песчинок
+// на Math.sin/cos уходило 60–77 % расчёта кадра. Отрицательные углы и большие времена — через маску.
+const TAB = 8192, TK = TAB / (Math.PI * 2), SIN = new Float32Array(TAB);
+for (let i = 0; i < TAB; i++) SIN[i] = Math.sin(i / TK);
+export const fsin = x => SIN[(x * TK) & (TAB - 1)];
+export const fcos = x => SIN[(x * TK + TAB / 4) & (TAB - 1)];
+
 /** Общее поле, которое несёт все собранные фигуры: медленная волна + дыхание. Пишет смещение в out[0..2]. */
 export function field(x, y, t, out) {
-  const breathe = 0.014 * Math.sin(t * 0.85);
-  out[0] = Math.sin(y * 0.11 + t * 0.55) * 0.55 + Math.sin(x * 0.045 + t * 0.31) * 0.5 + x * breathe;
-  out[1] = Math.cos(x * 0.09 + t * 0.47) * 0.6 + Math.sin(t * 0.83 + x * 0.03) * 0.4 + y * breathe;
-  out[2] = Math.sin(x * 0.07 + y * 0.05 + t * 0.6) * 1.7;
+  const breathe = 0.014 * fsin(t * 0.85);
+  out[0] = fsin(y * 0.11 + t * 0.55) * 0.55 + fsin(x * 0.045 + t * 0.31) * 0.5 + x * breathe;
+  out[1] = fcos(x * 0.09 + t * 0.47) * 0.6 + fsin(t * 0.83 + x * 0.03) * 0.4 + y * breathe;
+  out[2] = fsin(x * 0.07 + y * 0.05 + t * 0.6) * 1.7;
   return out;
 }
 
@@ -276,7 +283,7 @@ export class DotEngine {
     this.bb[i] = P[o + 2]; this.sz[i] = P[o + 6] * (layer ? 0.8 + Math.random() * 0.35 : 1);
     this.kk[i] = 16 + Math.random() * 20;
     // слой песка вокруг точки: чем больше песка в фигуре, тем толще её линии
-    const r = layer ? Math.min(0.95, 0.12 * Math.sqrt(layer)) * (0.3 + 0.7 * Math.random()) : 0, a = Math.random() * 6.2832;
+    const r = layer ? Math.min(0.3, 0.06 * Math.sqrt(layer)) * (0.35 + 0.65 * Math.random()) : 0, a = Math.random() * 6.2832;
     this.jx[i] = r * Math.cos(a); this.jy[i] = r * Math.sin(a); this.jz[i] = (Math.random() - 0.5) * r * (rec.xf ? 2 : 1);
     // когда трогаться: первая сборка фигуры идёт в своей манере, дальнейшие перетекания — сразу
     let d = Math.random() * 0.3;
@@ -293,7 +300,7 @@ export class DotEngine {
     // стая ещё в воздухе: песчинка отрывается от неё под конец полёта — край за краем, лентой
     if (!quick && this.flockEnd > this.time) {
       const s = 0.5 + 0.5 * (this.ax[i] * this.flockDir[0] + this.az[i] * this.flockDir[1]);
-      this.ts[i] = Math.max(this.ts[i], this.flockEnd - 0.45 + s * 0.85 + Math.random() * 0.12);
+      this.ts[i] = this.flockEnd - 0.45 + s * 0.45 + d + Math.random() * 0.1;
     }
     if (k === 3 && rec.emit) {
       this.kind[i] = 5;
@@ -584,11 +591,11 @@ export class DotEngine {
         } else {
           {
             // оболочка: песок течёт полосами — у экватора быстрее, у полюсов медленнее, как атмосфера планеты
-            const lat = ay[i], fl = this.flowA * (0.55 + 0.9 * (1 - lat * lat)), cf = Math.cos(fl), sf = Math.sin(fl);
+            const lat = ay[i], fl = this.flowA * (0.55 + 0.9 * (1 - lat * lat)), cf = fcos(fl), sf = fsin(fl);
             const xb = ax[i] * cf + az[i] * sf, dz = az[i] * cf - ax[i] * sf;
             const yb = lat * ct - dz * st, zb = lat * st + dz * ct;
-            const def = W[3] * Math.sin(xb * W[0] + yb * W[1] + zb * W[2] + W[4]) + W[8] * Math.sin(xb * W[5] + yb * W[6] + zb * W[7] + W[9])
-              + W[13] * Math.sin(xb * W[10] + yb * W[11] + zb * W[12] + W[14]) + W[18] * Math.sin(xb * W[15] + yb * W[16] + zb * W[17] + W[19]);
+            const def = W[3] * fsin(xb * W[0] + yb * W[1] + zb * W[2] + W[4]) + W[8] * fsin(xb * W[5] + yb * W[6] + zb * W[7] + W[9])
+              + W[13] * fsin(xb * W[10] + yb * W[11] + zb * W[12] + W[14]) + W[18] * fsin(xb * W[15] + yb * W[16] + zb * W[17] + W[19]);
             const rr = R * br[i] * (1 + def);                     // вязкие вздутия плывут по шару — он перетекает, как жидкость
             gx = fx + xb * rr; gy = fy + yb * rr; gz = fz + zb * rr;
             ks = 9; cs = 5.2;
@@ -600,17 +607,17 @@ export class DotEngine {
               // место песчинки в стае: её точка в шаре, растянутая, закрученная и изогнутая общей формой стаи
               const rb = 0.3 + 0.7 * br[i];
               let lx = ax[i] * rb, ly = ay[i] * rb, lz = az[i] * rb;
-              lx += 0.15 * Math.sin(lx * 7 - Ft * 4.2); lz += 0.12 * Math.sin(lz * 6 + Ft * 3.1);   // волны плотности бегут по стае — в ней видны сгустки и разрежения
-              const ta = Ftw * lx, tc = Math.cos(ta), tsn = Math.sin(ta);
+              lx += 0.15 * fsin(lx * 7 - Ft * 4.2); lz += 0.12 * fsin(lz * 6 + Ft * 3.1);   // волны плотности бегут по стае — в ней видны сгустки и разрежения
+              const ta = Ftw * lx, tc = fcos(ta), tsn = fsin(ta);
               const ly2 = ly * tc - lz * tsn, lz2 = ly * tsn + lz * tc;
-              const X = lx * Fsx, Y = ly2 * Fsy + Fbend * Math.sin(lx * Fbk + Fbw), Z = lz2 * Fsz + Fbend * 0.7 * Math.sin(lx * 1.7 - Fbw * 0.8);   // лист изгибается и складывается
+              const X = lx * Fsx, Y = ly2 * Fsy + Fbend * fsin(lx * Fbk + Fbw), Z = lz2 * Fsz + Fbend * 0.7 * fsin(lx * 1.7 - Fbw * 0.8);   // лист изгибается и складывается
               const X2 = X * Fcy + Z * Fsy2, Z2 = Z * Fcy - X * Fsy2;
               const Y2 = Y * Fcp - Z2 * Fsp, Z3 = Y * Fsp + Z2 * Fcp;
               const s = sd[i], wb = 1.1;                                 // каждая «птица» рыскает сама по себе — края стаи мягкие
-              const qx = Fcx + X2 + Math.sin(now * 2.3 + s) * wb, qy = Fcyy + Y2 + Math.cos(now * 1.9 + s * 1.3) * wb, qz = Fcz + Z3 + Math.sin(now * 1.6 + s * 0.7) * wb;
+              const qx = Fcx + X2 + fsin(now * 2.3 + s) * wb, qy = Fcyy + Y2 + fcos(now * 1.9 + s * 1.3) * wb, qz = Fcz + Z3 + fsin(now * 1.6 + s * 0.7) * wb;
               gx += (qx - gx) * FL; gy += (qy - gy) * FL; gz += (qz - gz) * FL;
               ks += (6 - ks) * FL; cs += (3.6 - cs) * FL;              // мягкая пружина: песчинки догоняют стаю с запаздыванием
-              aT += (0.55 + 0.25 * Math.sin(s * 7.1) - aT) * FL;      // полупрозрачнее: где «птиц» гуще, стая темнее и плотнее
+              aT += (0.55 + 0.25 * fsin(s * 7.1) - aT) * FL;      // полупрозрачнее: где «птиц» гуще, стая темнее и плотнее
             }
           }
         }
@@ -639,17 +646,17 @@ export class DotEngine {
           ks += 22;
         } else {
           const s = sd[i];
-          gx = tx[i] + jx[i] + Math.sin(now * 1.3 + s * 3.1) * 0.07;     // каждая песчинка чуть дрожит на месте
-          gy = ty[i] + jy[i] + Math.cos(now * 1.1 + s * 2.3) * 0.07;
+          gx = tx[i] + jx[i] + fsin(now * 1.3 + s * 3.1) * 0.07;     // каждая песчинка чуть дрожит на месте
+          gy = ty[i] + jy[i] + fcos(now * 1.1 + s * 2.3) * 0.07;
           gz = tz[i] + jz[i];
           if (e.popS !== 1) { gx = e.cx + (gx - e.cx) * e.popS; gy = e.cy + (gy - e.cy) * e.popS; }
           const a = ap[i];
           if (a) {
             const q = now - ts[i];
-            if (a === 1) { if (q < 0.3) { gy = top; gx += Math.sin(s) * 1.5; ks = 26; } else ap[i] = 0; }
+            if (a === 1) { if (q < 0.3) { gy = top; gx += fsin(s) * 1.5; ks = 26; } else ap[i] = 0; }
             else if (q < 0.9) {
               const f = 1 - q / 0.9, ang = f * f * 2.8 * e.dir, rr = 1 + f * 0.9;
-              const dx = gx - e.cx, dy = gy - e.cy, c = Math.cos(ang), sn = Math.sin(ang);
+              const dx = gx - e.cx, dy = gy - e.cy, c = fcos(ang), sn = fsin(ang);
               gx = e.cx + (dx * c - dy * sn) * rr; gy = e.cy + (dx * sn + dy * c) * rr;
             } else ap[i] = 0;
           }
@@ -674,10 +681,10 @@ export class DotEngine {
         if (f.steady) aT = e.level;
         else {
           const edge = Math.min(1, uu * 14, (1 - uu) * 14);
-          const wv = 0.5 + 0.5 * Math.cos(6.2832 * (uu * f.waves - age * 0.9));   // бегущий сгусток
+          const wv = 0.5 + 0.5 * fcos(6.2832 * (uu * f.waves - age * 0.9));   // бегущий сгусток
           if (f.mode === 1) aT = edge * e.level * (0.8 + 0.2 * wv);                     // поток: ровная лента
           else if (f.mode === 2) {                                                    // капли: сгустки едут вместе с песком
-            const dr = 0.5 + 0.5 * Math.cos(6.2832 * (uu - age * f.rate) * f.waves);
+            const dr = 0.5 + 0.5 * fcos(6.2832 * (uu - age * f.rate) * f.waves);
             aT = edge * e.level * (0.06 + 0.94 * dr ** 10);
           } else aT = edge * (0.45 + 0.55 * wv * wv) * e.level;
           if (uu < f.rate * dt * 1.05) { px[i] = gx; py[i] = gy; pz[i] = gz; vx[i] = vy[i] = vz[i] = 0; al[i] = 0; }
@@ -699,12 +706,12 @@ export class DotEngine {
         const e = slots[slot[i]], sw = e.swarm, rr = u[i], s = sd[i];
         if (sw.orbit) {
           const a = tx[i] + (now - e.t0) * 1.5 / (0.4 + rr / sw.R * 1.6);
-          gx = sw.cx + rr * Math.cos(a); gy = sw.cy + rr * Math.sin(a); gz = Math.sin(a + s) * rr * 0.12;
+          gx = sw.cx + rr * fcos(a); gy = sw.cy + rr * fsin(a); gz = fsin(a + s) * rr * 0.12;
         } else {
           const wob = 0.35 + sw.R * 0.07;
-          gx = sw.cx + rr * Math.cos(tx[i]) + Math.sin(now * 1.1 + s) * wob + Math.sin(now * 0.37 + s * 1.9) * wob;
-          gy = sw.cy + rr * Math.sin(tx[i]) + Math.cos(now * 0.9 + s * 1.7) * wob + Math.cos(now * 0.41 + s * 0.6) * wob;
-          gz = Math.sin(now * 0.6 + s) * 0.9;
+          gx = sw.cx + rr * fcos(tx[i]) + fsin(now * 1.1 + s) * wob + fsin(now * 0.37 + s * 1.9) * wob;
+          gy = sw.cy + rr * fsin(tx[i]) + fcos(now * 0.9 + s * 1.7) * wob + fcos(now * 0.41 + s * 0.6) * wob;
+          gz = fsin(now * 0.6 + s) * 0.9;
         }
         field(gx, gy, now, _f); gx += _f[0]; gy += _f[1]; gz += _f[2];
         ks = 12; cs = 5.5;

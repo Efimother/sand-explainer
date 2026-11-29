@@ -894,8 +894,8 @@ export class Scene {
   forget() { this.specs.clear(); }
 
   /** Разобрать слайд: по умолчанию — взрывом от середины. */
-  clear(style = 'none', keep = null) {
-    if (this.els.size) this.engine.flock(1.5);
+  clear(style = 'none', keep = null, flight = 1.5) {
+    if (this.els.size) this.engine.flock(flight);
     this.engine.drift = 0;
     this._camGen = (this._camGen || 0) + 1;
     this.engine.shot(HOME, 1.4);
@@ -1075,6 +1075,16 @@ export class Scene {
   }
   /** Готов ли рисунок сценки (для проигрывателя: ждать ли перед кадром). */
   sceneReady(spec) { return typeof spec?.svg !== 'string' || !!this._svgReady?.has(spec.svg); }
+
+  /**
+   * Пришла раскадровка ответа: песок взлетает стаей сразу, не дожидаясь первого кадра (он придёт через 0,5–1,5 с).
+   * Фигуры потом собираются прямо из летящей стаи — полёт не продлевается, и голос начинается раньше.
+   */
+  beginAnswer() {
+    if (this.els.size) return;
+    this.engine.flock(1.3);
+    this.engine.shot(PULLBACK, 2.2);
+  }
 
   /** Режим «покажи»: весь песок стаей превращается в одну сценку во весь экран. */
   showScene(spec) {
@@ -1451,7 +1461,7 @@ export class Scene {
         const from = e.morph != null ? String(e.morph) : String(e.id), rec = this.engine.byId.get(from);
         if (rec) { keep.add(from); prefer.set(String(e.id), rec.idx.slice()); }
       }
-      this.clear('none', keep); base = 0.2;   // фигуры взлетают стаей, камера отъезжает, и из стаи лентами собирается следующий слайд
+      this.clear('none', keep, 1.3); base = 0.2;   // фигуры взлетают стаей, камера отъезжает, и из стаи лентами собирается следующий слайд
       this.engine.shot(PULLBACK, 2.6);
       this.preferNext = prefer;
       if (lname) { this.layout = LAYOUTS[lname]; this.layoutName = lname; }
@@ -1461,9 +1471,12 @@ export class Scene {
     // Слайд рождается из песка целиком: песок взлетает стаей, стая меняет форму, а под конец полёта
     // лентами стекает во все элементы слайда сразу.
     const assembling = newSlide || (!this.els.size && items.some(e => !isLink(e)));
-    const FE = newSlide ? 2.0 : 1.6;                          // сколько летит стая
-    if (assembling && !newSlide) { base = 0.15; this.engine.shot(PULLBACK, 2.2); }
-    if (assembling) { this.engine.flock(FE); this._labelExtra = Math.max(0, FE + 0.35 - base); }
+    // сколько ещё летит стая: на новом слайде — 1,3 с; на первом — сколько осталось от взлёта по раскадровке (не продлеваем);
+    // если раскадровки не было или стая уже села (модель ответила поздно, зритель и так ждал) — короткий взлёт
+    const now = this.engine.time, flying = this.engine.flockEnd > now;
+    const FE = newSlide ? 1.3 : flying ? Math.max(0.35, this.engine.flockEnd - now) : 0.5;
+    if (assembling && !newSlide) { base = 0.15; if (!flying) this.engine.shot(PULLBACK, 2.2); }
+    if (assembling) { if (!flying || newSlide) this.engine.flock(FE); this._labelExtra = Math.max(0, FE + 0.35 - base); }
     const added = [];
     // строим сначала объекты, потом стрелки (стрелке нужны оба конца); перетекающие объекты начинают сразу
     const when = (e, k) => (this.preferNext?.has(String(e.id)) || e.morph != null ? 0.1 : base + Math.min(0.25, k * 0.03));
@@ -1473,7 +1486,7 @@ export class Scene {
     this._labelExtra = 0;
     if (assembling) { this._stage = null; this._lastShot = null; }
     // пауза перед голосом: новый слайд должен успеть собраться; между фразами — вдох, камера уже в пути
-    const lead = newSlide ? FE + 0.7 : assembling ? FE + 0.45 : precued ? 0.45 : 0.8;
+    const lead = assembling ? FE + 0.45 : precued ? 0.45 : 0.8;
     // start — когда слайд собран; камера трогается к первому объекту за 1,2 с до этого, вместе с лентами песка
     this._direct(beat, dur, words, assembling ? FE + 0.9 : 0, added, lead);
     return lead;

@@ -5,6 +5,7 @@
     "effort": "low",
     "fallbackModel": "haiku",
     "hedgeAfterMs": 450,
+    "hedgeTextMs": 1300,
     "bin": ""
   },
   "tts": {

@@ -3,6 +3,7 @@
   "private": true,
   "description": "Объяснения и анимации, которые собираются из песчинок: Claude Code CLI + ElevenLabs + WebGL",
   "license": "MIT",
+  "type": "module",
   "scripts": {
     "start": "node server.mjs",
     "test": "node --test \"test/*.test.mjs\"",

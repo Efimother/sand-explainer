@@ -2,7 +2,7 @@
 // Вопрос → Claude (по подписке, через Claude Code CLI) → сценарий кадрами → ElevenLabs (голос + таймкоды) → браузер.
 // Без зависимостей: только встроенные модули Node 20+.
 import http from 'node:http';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -108,6 +108,7 @@ function cleanEnv() {
   for (const k of Object.keys(env)) {
     if (/^(CLAUDE_CODE_|CLAUDECODE$|CLAUDE_AGENT_SDK_|ANTHROPIC_|CLAUDE_PID$|CLAUDE_PREVIEW)/.test(k)) delete env[k];
   }
+  env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';   // без автообновления, телеметрии и прочего фонового трафика
   return env;
 }
 
@@ -166,8 +167,23 @@ class ClaudeProc {
   kill() {
     if (this.dead) return;
     try { this.child.stdin.end(); } catch {}
-    try { this.child.kill(); } catch {}
+    // На Windows kill() гасит только сам процесс — его потомки остались бы сиротами; taskkill /T — всё дерево.
+    if (process.platform === 'win32' && this.child.pid) execFile('taskkill', ['/PID', String(this.child.pid), '/T', '/F'], { windowsHide: true }, () => {});
+    else try { this.child.kill(); } catch {}
   }
+}
+
+// Процессы CLI, оставшиеся от прошлого запуска сервера (его убили, не дав прибрать): узнаём по папке
+// с промптами в командной строке и по тому, что их родителя больше нет. Чужие процессы claude не трогаем.
+function reapOrphans() {
+  if (process.platform !== 'win32') return;
+  const ps = `$all = Get-CimInstance Win32_Process; $ids = @{}; $all | % { $ids[[int]$_.ProcessId] = 1 };
+$all | ? { $_.Name -eq 'claude.exe' -and $_.CommandLine -like '*explain-dots-cwd*' -and -not $ids.ContainsKey([int]$_.ParentProcessId) } |
+% { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; $_.ProcessId }`;
+  execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true }, (err, out) => {
+    const n = String(out || '').split(/\s+/).filter(Boolean).length;
+    if (n) log(`Убрал процессов CLI от прошлого запуска: ${n}`);
+  });
 }
 
 // Один «прогретый» процесс ждёт вопроса: запуск CLI не входит во время ответа.
@@ -180,6 +196,7 @@ function ensureWarm() {
   if (!CLAUDE_BIN) return;
   lastActivity = Date.now();
   setTimeout(ensureWarmShow, 1500);                      // и процесс для сценок — чуть позже, чтобы не мешать старту основного
+  setTimeout(ensureWarmBackup, 2500);                    // и запасной
   if (warm && (warm.dead || Date.now() - warm.born > WARM_MAX_AGE)) { warm.kill(); warm = null; }
   if (!warm) {
     const p = new ClaudeProc();
@@ -200,17 +217,40 @@ function takeShowProc() {
   setTimeout(ensureWarmShow, 250);
   return p;
 }
+// Запасная модель тоже держится запущенной: раньше её запуск с нуля съедал 1–2 с как раз тогда, когда она нужна.
+let warmBackup = null;
+function ensureWarmBackup() {
+  if (!CLAUDE_BIN || !cfg.claude.fallbackModel) return;
+  if (warmBackup && (warmBackup.dead || Date.now() - warmBackup.born > WARM_MAX_AGE)) { warmBackup.kill(); warmBackup = null; }
+  if (!warmBackup) { const p = new ClaudeProc({ backup: true }); p.onExit = () => { if (warmBackup === p) warmBackup = null; }; warmBackup = p; }
+}
+function takeBackupProc() {
+  ensureWarmBackup();
+  const p = warmBackup;
+  warmBackup = null;
+  return p;
+}
 function takeProc() {
   const wasWarm = !!(warm && !warm.dead && Date.now() - warm.born > 400);
-  ensureWarm();
+  if (warm && (warm.dead || Date.now() - warm.born > WARM_MAX_AGE)) { warm.kill(); warm = null; }
+  if (!warm) { const p = new ClaudeProc(); p.onExit = () => { if (warm === p) warm = null; }; warm = p; }
   const p = warm;
   warm = null;
-  setTimeout(ensureWarm, 250);
+  // замену поднимает сам ответ — после первого кадра (см. handleAsk): запуск CLI не отнимает процессор в критические секунды
   return { proc: p, wasWarm };
 }
 setInterval(() => {
-  if (warm && Date.now() - lastActivity > WARM_IDLE_STOP) { warm.kill(); warm = null; }
-  if (warmShow && Date.now() - lastActivity > WARM_IDLE_STOP) { warmShow.kill(); warmShow = null; }
+  const idle = Date.now() - lastActivity;
+  if (idle > WARM_IDLE_STOP) {
+    for (const p of [warm, warmShow, warmBackup]) p?.kill();
+    warm = warmShow = warmBackup = null;
+    return;
+  }
+  // обновление по возрасту — в фоне, пока никто не спрашивает: к вопросу процесс уже свежий
+  if (!activeJob) {
+    if (warm && Date.now() - warm.born > WARM_MAX_AGE - 90e3) { warm.kill(); warm = null; ensureWarm(); }
+    if (warmBackup && Date.now() - warmBackup.born > WARM_MAX_AGE - 90e3) { warmBackup.kill(); warmBackup = null; ensureWarmBackup(); }
+  }
 }, 60e3).unref();
 
 // ───────────────────────── ElevenLabs ─────────────────────────
@@ -390,6 +430,7 @@ function handleAsk(req, res, body) {
     if (salvaged) norm.fixes.push({ i: norm.n - 1, msg: 'кадр спасён из битой строки' });
     const i = beatIndex++;
     mark('beat0');
+    job.onFirstBeat?.(); job.onFirstBeat = null;
     job.says[i] = plainSay(b.say);
     job.beats.push(b);
     emit({ type: 'beat', i, ...b, say: plainSay(b.say) });
@@ -449,7 +490,7 @@ function handleAsk(req, res, body) {
     const timing = { ...job.marks, firstText: job.firstText };
     emit({
       type: 'done', id: job.id, beats: beatIndex, searched: job.searched, firstText: job.firstText, thinkMs: job.thinkMs, warm: wasWarm,
-      backup: !!winner?.backup, timing, fixes: norm.fixes.length, issues: check.issues.map(x => x.kind),
+      backup: !!winner?.backup, hedge: job.hedge || null, timing, fixes: norm.fixes.length, issues: check.issues.map(x => x.kind),
       tokens: { in: (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0), out: u.output_tokens || 0 },
       usage: { input: u.input_tokens || 0, cacheCreate: u.cache_creation_input_tokens || 0, cacheRead: u.cache_read_input_tokens || 0, out: u.output_tokens || 0 },
     });
@@ -464,17 +505,19 @@ function handleAsk(req, res, body) {
 
   // Подстраховка: основная модель изредка уходит в размышления на 5–10 секунд, и отключить это нельзя.
   // Если она задумалась дольше hedgeAfterMs — параллельно спрашиваем запасную; показываем того, кто начал писать первым.
-  const startBackup = () => {
+  const startBackup = why => {
     if (job.done || winner || [...procs].some(p => p.backup)) return;
-    const b = new ClaudeProc({ backup: true });
+    const b = takeBackupProc() || new ClaudeProc({ backup: true });
+    job.hedge = why;
     procs.add(b);
     wire(b);
     b.send(buildPrompt(question, 'off'));
-    log(`подстраховка на ${T()}мс: основная модель думает, запущена запасная (${cfg.claude.fallbackModel})`);
+    log(`подстраховка на ${T()}мс (${why}): запущена запасная (${cfg.claude.fallbackModel})`);
+    setTimeout(ensureWarmBackup, 3000);
   };
   const armBackup = () => {
     if (hedgeTimer || !cfg.claude.fallbackModel || search === 'on') return;
-    hedgeTimer = setTimeout(() => { if (thinkFrom) startBackup(); }, cfg.claude.hedgeAfterMs ?? 700);
+    hedgeTimer = setTimeout(() => { if (thinkFrom) startBackup('думает'); }, cfg.claude.hedgeAfterMs ?? 700);
   };
 
   const wire = p => {
@@ -518,8 +561,18 @@ function handleAsk(req, res, body) {
   emit({ type: 'start', id: job.id, warm: wasWarm });
   if (proc.dead) return fail(`Claude CLI не запустился. ${proc.stderr.trim().slice(-300)}`);
   wire(proc);
-  if (process.env.EXPLAIN_FORCE_BACKUP) { drop(proc); startBackup(); }   // отладка: отвечать только запасной моделью
-  else { proc.send(buildPrompt(question, search)); mark('sent'); }
+  if (process.env.EXPLAIN_FORCE_BACKUP) { drop(proc); startBackup('отладка'); }   // отладка: отвечать только запасной моделью
+  else {
+    proc.send(buildPrompt(question, search)); mark('sent');
+    // основная модель молчит дольше обычного (её первый текст — ≈0,75 с) — не ждём, подключаем запасную
+    const deadline = cfg.claude.hedgeTextMs ?? 1300;
+    if (cfg.claude.fallbackModel && search !== 'on' && deadline > 0) setTimeout(() => { if (!job.firstText && !job.done) startBackup('молчит'); }, deadline);
+  }
+  // свежий прогретый процесс для следующего вопроса — после первого кадра или через 3 с, что раньше
+  let refilled = false;
+  const refill = () => { if (!refilled) { refilled = true; ensureWarm(); } };
+  job.onFirstBeat = refill;
+  setTimeout(refill, 3000);
 }
 
 // ───────────────────────── режим «покажи» ─────────────────────────
@@ -731,9 +784,10 @@ server.listen(PORT, '127.0.0.1', () => {
   log(`Точки: http://localhost:${PORT}`);
   log(`Claude: ${CLAUDE_BIN ? `${cfg.claude.model} (${CLAUDE_BIN})` : 'CLI НЕ НАЙДЕН'}`);
   log(`Голос: ${EL ? `${cfg.tts.model}, ${cfg.tts.voiceName || cfg.tts.voiceId} (ключ: ${EL.source})` : 'ключ ElevenLabs не найден — без озвучки'}`);
+  reapOrphans();
   ensureWarm();
 });
 
-const shutdown = () => { warm?.kill(); activeJob?.abort(); process.exit(0); };
+const shutdown = () => { for (const p of [warm, warmShow, warmBackup]) p?.kill(); activeJob?.abort(); setTimeout(() => process.exit(0), 300); };
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
