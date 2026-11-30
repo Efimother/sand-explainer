@@ -70,7 +70,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
 
 .stage {
   position: relative;
-  width: min(100%, calc((100vh - 226px) * 16 / 9));
+  width: min(calc(100vw - 48px - 46px), calc((100vh - 272px) * 16 / 9));   /* справа — столбик кнопок */
   aspect-ratio: 16 / 9;
   flex: 0 0 auto;
   border-radius: 22px;
@@ -185,7 +185,9 @@ button { font: inherit; color: inherit; cursor: pointer; }
   padding: 1.7cqw 2cqw 0;
   pointer-events: none;
 }
-.stage-top .tools { justify-self: end; }
+/* сцена и справа от неё — столбик кнопок управления */
+.stage-row { display: flex; align-items: flex-start; gap: 12px; max-width: 100%; }
+.stage-row .tools { flex-direction: column; padding-top: 4px; }
 
 .crumbs {
   display: flex;
@@ -343,14 +345,18 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .next {
   width: min(100%, 860px);
   display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
+  flex-wrap: nowrap;                 /* одна строка постоянной высоты; не влезает — листается вбок */
+  overflow-x: auto;
+  scrollbar-width: none;
+  justify-content: safe center;
   gap: 6px;
   padding: 0 8px;
 }
-.next[hidden] { display: none; }
+/* место под строку всегда занято: появление кнопок не сдвигает страницу и не выталкивает подвал */
+.next { min-height: 34px; }
+.next[hidden] { display: flex !important; visibility: hidden; }
 .next .chip { background: var(--panel); }
-.next .chip.q { color: var(--text); white-space: normal; text-align: left; max-width: 100%; }
+.next .chip.q { color: var(--text); }
 
 /* ───────── строка вопроса ───────── */
 
@@ -428,7 +434,8 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .meta b { font-weight: 600; color: var(--muted); }
 .meta a { color: var(--muted); text-decoration: none; border-bottom: 1px solid var(--line-strong); }
 .meta a:hover { color: var(--text); }
-.meta .credit { flex: 0 0 auto; opacity: 0.75; }
+.meta .credit { flex: 0 1 auto; min-width: 0; opacity: 0.75; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#timing { flex: 0 0 auto; white-space: nowrap; }
 .meta .credit a { border-bottom: 0; color: inherit; }
 #sources { text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #sources a + a { margin-left: 12px; }
@@ -437,4 +444,6 @@ button { font: inherit; color: inherit; cursor: pointer; }
   .shell { padding: 10px 10px 8px; gap: 8px; }
   .stage { border-radius: 14px; width: 100%; }
   #btnSearch { display: none; }
+  .stage-row { flex-direction: column; align-items: stretch; }
+  .stage-row .tools { flex-direction: row; justify-content: flex-end; padding-top: 0; }
 }

@@ -10,6 +10,7 @@
 </head>
 <body>
 <main class="shell">
+  <div class="stage-row">
   <section class="stage" id="stage" aria-label="Экран объяснения">
     <canvas id="gl"></canvas>
     <!-- Надписи схемы: обычный текст в том же «пространстве», что и песок -->
@@ -18,30 +19,31 @@
     <div class="stage-top">
       <nav class="crumbs" id="crumbs" aria-label="Ход разговора"></nav>
       <ol class="rail" id="rail" aria-label="Шаги объяснения"></ol>
-      <div class="tools">
-        <button class="tool" id="btnPause" type="button" title="Пауза (пробел)" hidden>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path class="pz" d="M9 6v12M15 6v12"/><path class="pl" d="M8 5.5v13l10-6.5z"/></svg>
-        </button>
-        <button class="tool" id="btnBoard" type="button" title="Конспект: все шаги ответа" hidden>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6h14M5 12h14M5 18h9"/></svg>
-        </button>
-        <button class="tool txt" id="btnRate" type="button" title="Темп речи">1×</button>
-        <button class="tool txt" id="btnSubs" type="button" title="Субтитры">СС</button>
-        <button class="tool" id="btnReplay" type="button" title="Повторить объяснение" hidden>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v6h6"/><path d="M4.6 14a8 8 0 1 0 1.7-7.6L4 10"/></svg>
-        </button>
-        <button class="tool" id="btnTheme" type="button" title="Светлая или тёмная тема">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg>
-        </button>
-        <button class="tool" id="btnMute" type="button" title="Звук">
-          <svg viewBox="0 0 24 24" aria-hidden="true" id="icoSound"><path d="M4 9.5v5h4l5 4v-13l-5 4z"/><path class="wave" d="M16.5 8.5a5 5 0 0 1 0 7"/><path class="wave" d="M19 6a8.5 8.5 0 0 1 0 12"/><path class="off" d="M17 9.5l5 5M22 9.5l-5 5"/></svg>
-        </button>
-      </div>
     </div>
 
     <div class="status" id="status" role="status" aria-live="polite"></div>
     <aside class="board" id="board" aria-label="Конспект" hidden></aside>
   </section>
+    <div class="tools" aria-label="Управление показом">
+      <button class="tool" id="btnPause" type="button" title="Пауза (пробел)" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path class="pz" d="M9 6v12M15 6v12"/><path class="pl" d="M8 5.5v13l10-6.5z"/></svg>
+      </button>
+      <button class="tool" id="btnBoard" type="button" title="Конспект: все шаги ответа" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6h14M5 12h14M5 18h9"/></svg>
+      </button>
+      <button class="tool txt" id="btnRate" type="button" title="Темп речи">1×</button>
+      <button class="tool txt" id="btnSubs" type="button" title="Субтитры">СС</button>
+      <button class="tool" id="btnReplay" type="button" title="Повторить объяснение" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v6h6"/><path d="M4.6 14a8 8 0 1 0 1.7-7.6L4 10"/></svg>
+      </button>
+      <button class="tool" id="btnTheme" type="button" title="Светлая или тёмная тема">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg>
+      </button>
+      <button class="tool" id="btnMute" type="button" title="Звук">
+        <svg viewBox="0 0 24 24" aria-hidden="true" id="icoSound"><path d="M4 9.5v5h4l5 4v-13l-5 4z"/><path class="wave" d="M16.5 8.5a5 5 0 0 1 0 7"/><path class="wave" d="M19 6a8.5 8.5 0 0 1 0 12"/><path class="off" d="M17 9.5l5 5M22 9.5l-5 5"/></svg>
+      </button>
+    </div>
+  </div>
 
   <div class="subs" id="subs" aria-live="off"></div>
   <nav class="next" id="next" aria-label="Что дальше" hidden></nav>
