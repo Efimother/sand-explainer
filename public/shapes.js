@@ -1438,7 +1438,8 @@ export class Scene {
     const ends = built.link ? [el.from, el.to].map(v => (typeof v === 'string' || typeof v === 'number' ? String(v).split('.')[0] : null)) : null;
     this.els.set(id, { bounds: built.bounds, rects, node: this._labels(id, built.labels, delay), moving: built.moving, base: { x: num(el.x, 50), y: num(el.y, 26) }, ends });
     // Заметка сбоку (карточка или текст в ячейке для заметок) — то, что читают, а не слушают: видна сразу, без света.
-    const note = (built.type === 'card' || built.type === 'text') && /^[dn]\d$/.test(String(el.slot ?? ''));
+    // карточки и текст не прячем никогда: в тени от них оставалась пустая рамка без надписей
+    const note = built.type === 'card' || built.type === 'text';
     if (note) this.revealed.add(id);
     else if (this.shadowOn && !this.revealed.has(id)) {
       const r = this.engine.byId.get(id);
