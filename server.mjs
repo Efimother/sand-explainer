@@ -11,7 +11,8 @@ import { ObjectStream, SvgStream, parseLoose, salvageBeat, partialSay, partialQu
 import { ScriptNormalizer, cleanSay, plainSay, voiceSay, knownIcon, knownSolid } from './lib/normalize.mjs';
 import { createLibrary, normKey } from './lib/library.mjs';
 import { requestProblem } from './lib/guard.mjs';
-import { validateScript } from './lib/validate.mjs';
+import { validateScript, shares, elementText } from './lib/validate.mjs';
+import { LAYOUTS as SLOT_LAYOUTS, layoutOf } from './public/layouts.js';
 import { createAnswers } from './lib/answers.mjs';
 
 const ROOT = import.meta.dirname;
@@ -36,7 +37,8 @@ const library = createLibrary(SCENES, (...a) => log(...a));
 const DATA = path.join(ROOT, 'data');
 // Готовые ответы (сценарий + голос) — тоже в data/: повторный вопрос в начале разговора показывается мгновенно.
 const answers = createAnswers(path.join(DATA, 'answers'), (...a) => log(...a));
-const promptHash = () => crypto.createHash('sha1').update(systemPrompt()).digest('hex').slice(0, 12);
+// версия — по самой инструкции prompt.md: библиотека сценок растёт сама и не должна делать сохранённые ответы чужими
+const promptHash = () => { systemPrompt(); return crypto.createHash('sha1').update(promptCache).digest('hex').slice(0, 12); };
 function writeMetric(obj) {
   try { fs.mkdirSync(DATA, { recursive: true }); fs.appendFileSync(path.join(DATA, 'metrics.jsonl'), JSON.stringify({ at: new Date().toISOString(), ...obj }) + '\n'); } catch {}
 }
@@ -460,7 +462,7 @@ function handleAsk(req, res, body) {
   let artCount = 0;
   const requestArt = e => {
     if (!e || String(e.t ?? e.type ?? '').toLowerCase() !== 'scene' || typeof e.svg === 'string' || Array.isArray(e.parts)) return;
-    const see = typeof e.see === 'string' ? cleanSay(e.see).slice(0, 160) : '';
+    const see = typeof e.see === 'string' ? cleanSay(e.see).slice(0, 160) : '';   // описание картины для художника
     const id = String(e.id);
     if (!see || arts.has(id)) return;
     arts.add(id);
@@ -471,13 +473,44 @@ function handleAsk(req, res, body) {
     if (++artCount > (cfg.show?.artMax ?? 4)) { emit({ type: 'art', id, error: 'лимит рисунков на ответ' }); return; }
     const t = T();
     pending.push(drawArt(see, artProcs).then(svg => {
-      if (svg) { library.save(see, { title: see, svg }); keep({ svg }); emit({ type: 'art', id, svg }); log(`художник: «${see.slice(0, 60)}» за ${T() - t}мс`); }
+      if (svg) { library.save(see, { title: see, svg, art: true }); keep({ svg }); emit({ type: 'art', id, svg }); log(`художник: «${see.slice(0, 60)}» за ${T() - t}мс`); }
       else emit({ type: 'art', id, error: 'рисунок не получился' });
     }));
   };
 
+  // Режиссёр: фраза должна показывать то, о чём говорит. Если ни одно её слово не совпадает с тем, на что смотрит
+  // зритель («немой» кадр), — заказываем художнику рисунок по описанию see (или по самой фразе) и ставим его в кадр:
+  // в свободную ячейку слайда, а нет места — новым слайдом. Работает для любой темы, без примеров в инструкции.
+  const slideEls = new Map();
+  const LINK_T = ['arrow', 'line', 'flow'];
+  const direct = (o, i) => {
+    const add = Array.isArray(o.add) ? o.add.filter(e => e && typeof e === 'object') : [];
+    // один слайд — одна фраза: фраза со своими элементами всегда начинает новый слайд
+    if (i > 0 && add.length && !(typeof o.layout === 'string' && layoutOf(o.layout) !== norm.layout)) o.clear = true;
+    if (add.length) { slideEls.clear(); for (const e of add) if (e.id != null) slideEls.set(String(e.id), e); }
+    if (i === 0 || artCount >= (cfg.show?.artMax ?? 4) || cfg.show?.director === false) return;
+    const say = plainSay(cleanSay(o.say || ''));
+    const objs = [...slideEls.values()].filter(e => !LINK_T.includes(String(e.t ?? e.type).toLowerCase()));
+    if (objs.length && shares(say, objs.map(elementText).join(' '))) return;
+    // see, описывающий сам слайд («карточка в свете»), художнику не годится — тогда рисуем по фразе
+    const ui = /карточк|столбик|в свете|слайд|подпис|стрелк|ячейк|график|таблиц/i;
+    const id = '_v' + i, see = cleanSay(typeof o.see === 'string' && o.see.trim() && !ui.test(o.see) ? o.see : say).slice(0, 160);
+    const art = { id, t: 'scene', see };
+    if (!add.length) { o.add = [{ ...art, slot: 'main' }]; o.layout = 'focus'; o.clear = true; }      // фраза без своего слайда — рисунок и есть слайд
+    else {
+      const lay = SLOT_LAYOUTS[layoutOf(o.layout || '') || norm.layout || 'focus'] || SLOT_LAYOUTS.focus;
+      const used = new Set(add.map(e => String(e.slot ?? '').toLowerCase()));
+      const free = Object.keys(lay).filter(k => !used.has(k) && !/^[dn]d$/.test(k));
+      if (free.length) o.add = [...add, { ...art, slot: free[0] }];
+      else { o.add = [{ ...art, slot: 'main' }, ...add.filter(e => String(e.t ?? e.type).toLowerCase() === 'card').slice(0, 1).map(e => ({ ...e, slot: '1' }))]; o.layout = 'focus'; }
+    }
+    slideEls.set(id, art);
+    norm.fixes.push({ i, msg: 'фраза о том, чего нет на слайде, → рисунок по see' });
+  };
+
   // Готовый кадр: починка, отправка на страницу, озвучка. partial — первый кадр, у которого пришла только часть элементов.
   const acceptBeat = (o, salvaged = false, partial = false) => {
+    direct(o, beatIndex);                                         // первый кадр (и частями) — только запоминаем элементы
     const b = norm.beat({ ...o, add: Array.isArray(o.add) ? o.add.map(inlineScene) : [] }, { partial });
     if (!b) return;
     if (salvaged) norm.fixes.push({ i: norm.n - 1, msg: 'кадр спасён из битой строки' });
@@ -506,6 +539,7 @@ function handleAsk(req, res, body) {
     early.held = early.held.filter(l => (final || linkEnds(l).every(id => norm.has(id) || out.some(o => String(o.id) === id))) ? (out.push(l), false) : true);
     if (!out.length) return;
     job.beats[0]?.add.push(...out);
+    for (const e of out) slideEls.set(String(e.id), e);
     emit({ type: 'add', i: 0, add: out });
     for (const e of out) requestArt(e);
   };

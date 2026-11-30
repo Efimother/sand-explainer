@@ -56,17 +56,13 @@ test('формулы: только математика, служебные им
   assert.equal(compileExpr('1/0')(0, 0, 0), 0);                     // бесконечность → 0, без NaN в движке
 });
 
-test('проверка сценария: пустой слайд, одинокий слайд, непосещённые объекты, повторы', () => {
+test('проверка сценария: короткий ответ, повторы', () => {
   const beats = [
-    { say: 'Инфляция — это рост цен.', layout: 'focus', add: [{ id: 'a', t: 'icon' }, { id: 'c', t: 'card' }], focus: ['a'] },
     { say: 'Цены растут, и деньги покупают меньше.', focus: ['a'] },
-    { say: 'Шаг один.', layout: 'process', add: [{ id: 's', t: 'card' }], focus: ['s'] },
     { say: 'Деньги покупают меньше, цены растут.', layout: 'big', add: [{ id: 'b', t: 'bars' }], focus: ['b'] },
   ];
   const kinds = validateScript(beats).issues.map(x => x.kind);
   assert.ok(kinds.includes('short'));
-  assert.ok(kinds.includes('unvisited'));                          // карточка «c» без взгляда
-  assert.ok(kinds.includes('lone-slide'));                         // слайд process — одна фраза
   assert.ok(kinds.includes('repeat'));
 });
 
@@ -84,12 +80,12 @@ test('сохранённые ответы: тот же вопрос — тот �
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('немой кадр: фраза о том, чего на экране нет', async () => {
+test('немой слайд: фраза о том, чего на её слайде нет', async () => {
   const { validateScript } = await import('../lib/validate.mjs');
   const kinds = validateScript([
-    { say: 'Кот урчит, когда доволен.', layout: 'focus', add: [{ id: 'cat', t: 'pic', label: 'Кот' }, { id: 'c', t: 'card', title: 'Урчание', rows: ['25–150 Гц'] }], focus: ['cat'] },
-    { say: 'Мышцы гортани быстро дрожат.', focus: ['c'] },
-    { say: 'Гортань дрожит и рождает звук.', layout: 'zoom', add: [{ id: 'lx', t: 'scene', see: 'гортань кота, связки дрожат' }], focus: ['lx'] },
+    { say: 'Насос качает воду из колодца.', layout: 'focus', add: [{ id: 'p', t: 'pic', label: 'Насос' }, { id: 'c', t: 'card', title: 'Подача', rows: ['20 л/мин'] }] },
+    { say: 'Клапан закрывается и держит давление.', layout: 'big', add: [{ id: 'c', t: 'card', title: 'Подача', rows: ['20 л/мин'] }] },
+    { say: 'Клапан закрывается, вода не течёт назад.', layout: 'zoom', add: [{ id: 'v', t: 'scene', see: 'клапан в разрезе закрывается' }] },
   ]).issues.filter(x => x.kind === 'mute').map(x => x.i);
-  assert.deepEqual(kinds, [1]);                                     // второй кадр «немой», третий — нет
+  assert.deepEqual(kinds, [1]);                                     // второй слайд «немой», третий — нет
 });

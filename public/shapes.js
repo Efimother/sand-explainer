@@ -1095,6 +1095,9 @@ export class Scene {
     this.camMode = 'soft';
     this.revealed = new Set();    // о ком на этом слайде уже рассказали — они видны; остальные пока в тени
     this.shadowOn = false;        // тени — только на слайдах объяснений (не в сценках «покажи»)
+    // Один слайд — одна фраза (его решение 01.12.2026): слайд собирается целиком и сразу, без тени и без света,
+    // перескакивающего по объектам. false — прежний режим (слайд на несколько фраз, свет ведёт по объектам).
+    this.wholeSlide = true;
   }
 
   /** Новый ответ: забыть объекты прошлого. */
@@ -1783,7 +1786,7 @@ export class Scene {
     // Слайд рождается из песка целиком: песок взлетает стаей, стая меняет форму, а под конец полёта
     // лентами стекает во все элементы слайда сразу.
     const assembling = newSlide || (!this.els.size && items.some(e => !isLink(e)));
-    if (assembling) { this.revealed = new Set(); this.shadowOn = true; }
+    if (assembling) { this.revealed = new Set(); this.shadowOn = !this.wholeSlide; }
     // сколько ещё летит стая: на новом слайде — 1,3 с; на первом — сколько осталось от взлёта по раскадровке (не продлеваем);
     // если раскадровки не было или стая уже села (модель ответила поздно, зритель и так ждал) — короткий взлёт
     const now = this.engine.time, flying = this.engine.flockEnd > now;
@@ -1804,7 +1807,8 @@ export class Scene {
     // «меньше движения»: новый слайд проявляется растворением — голос ждёт, пока кадр станет почти виден
     if (assembling) lead = Math.max(lead, this.engine.fadeLeft() - 0.15);
     // start — когда слайд собран; камера трогается к первому объекту за 1,2 с до этого, вместе с лентами песка
-    this._direct(beat, dur, words, assembling ? FE + 0.9 : 0, added, lead);
+    if (this.wholeSlide) this._cue(0, [], 1, true);                // весь слайд ровно, без подсветки
+    else this._direct(beat, dur, words, assembling ? FE + 0.9 : 0, added, lead);
     this._beat = { words, lead, t0: this.engine.time, focus: Array.isArray(beat.focus) ? beat.focus.map(String) : [] };
     return lead;
   }
@@ -1826,7 +1830,7 @@ export class Scene {
     const voiceIn = B.lead - (this.engine.time - B.t0);             // через сколько секунд (или сколько уже) звучит фраза
     const fresh = items.filter(e => !isLink(e) && (this.els.has(String(e.id)) || this.groups.has(String(e.id)))).map(e => String(e.id));
     const hot = B.focus.filter(id => fresh.includes(id.split('.')[0]));
-    if (hot.length && !(this._stage || []).some(id => hot.includes(id))) { this._cue(Math.max(0, voiceIn - 0.25), hot, 2.2); return added; }
+    if (!this.wholeSlide && hot.length && !(this._stage || []).some(id => hot.includes(id))) { this._cue(Math.max(0, voiceIn - 0.25), hot, 2.2); return added; }
     const gen = this._camGen;
     for (const id of fresh) {
       const at = this._mentionAt(id, B.words, true);
