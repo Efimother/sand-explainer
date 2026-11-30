@@ -143,6 +143,8 @@ function program(gl, vs, fs, attribs) {
 
 const SHADOW = 0.26;           // яркость «тени»: слайд уже собран, но о предмете ещё не говорили
 
+const CAM_HOME = { x: 0, y: 0, z: 0, zoom: 1, yaw: 0, pitch: 0 };
+
 export class DotEngine {
   constructor(canvas, { count = 24000, theme = 'light' } = {}) {
     this.canvas = canvas;
@@ -168,6 +170,7 @@ export class DotEngine {
     this.camV = { x: 0, y: 0, z: 0, zoom: 0, yaw: 0, pitch: 0 };
     this.camK = 1.6;
     this.drift = 0;             // 1 — камера медленно облетает сценку
+    this.camLock = true;        // камера всегда в центре, без наездов, поворотов и покачиваний (его решение 01.12.2026)
     this.still = false;         // «меньше движения» (настройка системы): без покачиваний и облётов, смена слайда растворением
     this.fadeK = 1; this.fadeT0 = null;
     // стая: пока она в воздухе (до flockEnd), свободный песок летит не в шар, а в её меняющуюся форму
@@ -440,7 +443,10 @@ export class DotEngine {
   }
 
   /** План камеры: { x, y, z, zoom, yaw, pitch } в координатах мира; speed — насколько резво (1 — спокойно, 3 — быстро). */
-  shot(t, speed = 1.6) { for (const k in this.camT) if (Number.isFinite(t[k])) this.camT[k] = t[k]; this.camK = speed; }
+  shot(t, speed = 1.6) {
+    if (this.camLock) t = CAM_HOME;                              // камера закреплена в центре: планы сцены её не двигают
+    for (const k in this.camT) if (Number.isFinite(t[k])) this.camT[k] = t[k]; this.camK = speed;
+  }
   get camD() { return CAM_D / this.cam.zoom; }
 
   /**
@@ -809,8 +815,8 @@ export class DotEngine {
       CV[key] += ((CT[key] - C[key]) * kc * kc - 2 * kc * CV[key]) * h;
       C[key] += CV[key] * h;
     }
-    const hand = this.still ? 0 : 1 / Math.sqrt(C.zoom);         // на крупном плане «ручная камера» спокойнее; «меньше движения» — совсем без неё
-    this.yaw = C.yaw + (this.still ? 0 : this.drift * 0.13 * Math.sin(now * 0.33)) + ((Math.sin(now * 0.11) * 0.04 + m.x * 0.06) * this.calm + this.orbitK * 0.22 * Math.sin(now * 0.07)) * hand;
+    const hand = this.still || this.camLock ? 0 : 1 / Math.sqrt(C.zoom);         // на крупном плане «ручная камера» спокойнее; «меньше движения» — совсем без неё
+    this.yaw = C.yaw + (this.still || this.camLock ? 0 : this.drift * 0.13 * Math.sin(now * 0.33)) + ((Math.sin(now * 0.11) * 0.04 + m.x * 0.06) * this.calm + this.orbitK * 0.22 * Math.sin(now * 0.07)) * hand;
     this.pitch = C.pitch + ((Math.cos(now * 0.09) * 0.018 - m.y * 0.035) * this.calm + this.orbitK * 0.08 * Math.sin(now * 0.053)) * hand;
     if (fade === 'dark') for (const key in C) { C[key] = CT[key]; CV[key] = 0; }   // кадр погас — камера сразу на новом плане
   }

@@ -434,6 +434,7 @@ function handleAsk(req, res, body) {
     clearTimeout(timer);
     clearTimeout(hedgeTimer);
     for (const p of [...procs]) drop(p);
+    for (const p of [...artProcs]) p.kill();
     if (B) { clearTimeout(B.timer); B.proc.onEvent = null; B.proc.onExit = null; B.proc.kill(); }
     if (activeJob === job) activeJob = null;
     if (job.aborted) ttsAbort.abort();                          // новый вопрос — недоговорённая озвучка не нужна
@@ -454,6 +455,27 @@ function handleAsk(req, res, body) {
     tts.set(say, promise);
     return promise;
   };
+  // Рисунки по описанию «что видно» (see): из библиотеки — сразу, иначе их рисует художник в фоне (не больше artMax на ответ).
+  const arts = new Set(), artProcs = new Set();
+  let artCount = 0;
+  const requestArt = e => {
+    if (!e || String(e.t ?? e.type ?? '').toLowerCase() !== 'scene' || typeof e.svg === 'string' || Array.isArray(e.parts)) return;
+    const see = typeof e.see === 'string' ? cleanSay(e.see).slice(0, 160) : '';
+    const id = String(e.id);
+    if (!see || arts.has(id)) return;
+    arts.add(id);
+    // готовый рисунок кладём и в сам кадр — сохранённый ответ потом покажется сразу с ним
+    const keep = art => { for (const b of job.beats) for (const x of b.add || []) if (String(x.id) === id) Object.assign(x, art); };
+    const known = library.find(see);
+    if (known) { const art = known.svg ? { svg: known.svg } : { parts: known.parts }; keep(art); emit({ type: 'art', id, ...art }); return; }
+    if (++artCount > (cfg.show?.artMax ?? 4)) { emit({ type: 'art', id, error: 'лимит рисунков на ответ' }); return; }
+    const t = T();
+    pending.push(drawArt(see, artProcs).then(svg => {
+      if (svg) { library.save(see, { title: see, svg }); keep({ svg }); emit({ type: 'art', id, svg }); log(`художник: «${see.slice(0, 60)}» за ${T() - t}мс`); }
+      else emit({ type: 'art', id, error: 'рисунок не получился' });
+    }));
+  };
+
   // Готовый кадр: починка, отправка на страницу, озвучка. partial — первый кадр, у которого пришла только часть элементов.
   const acceptBeat = (o, salvaged = false, partial = false) => {
     const b = norm.beat({ ...o, add: Array.isArray(o.add) ? o.add.map(inlineScene) : [] }, { partial });
@@ -465,6 +487,7 @@ function handleAsk(req, res, body) {
     job.says[i] = plainSay(b.say);
     job.beats.push(b);
     emit({ type: 'beat', i, ...b, say: plainSay(b.say) });
+    for (const e of b.add) requestArt(e);
     pending.push(startTts(b.say).then(r => {
       job.audio[i] = r.error ? null : { b64: r.b64, words: r.words, dur: r.dur };
       if (r.error) emit({ type: 'audio', i, error: r.error });
@@ -484,6 +507,7 @@ function handleAsk(req, res, body) {
     if (!out.length) return;
     job.beats[0]?.add.push(...out);
     emit({ type: 'add', i: 0, add: out });
+    for (const e of out) requestArt(e);
   };
   const earlyPartial = buf => {
     const p = partialBeat(buf);
@@ -748,6 +772,24 @@ function refineScene(subject, query) {
   };
   p.onExit = () => stop();
   p.send(`Покажи: ${subject}\n[Доработка. У тебя есть WebSearch: сначала сделай ровно один запрос — «${query || subject}», — и нарисуй по найденному точнее: устройство, пропорции, как движутся части. data-unsure не ставь.]`);
+}
+
+// Художник: рисунок для фразы объяснения по описанию «что видно» (see). Работает в фоне, пока звучат первые кадры:
+// первый — прогретым процессом сценок, остальные — новыми. Возвращает SVG или null.
+function drawArt(see, procs) {
+  return new Promise(resolve => {
+    const p = warmShow && !warmShow.dead ? takeShowProc() : new ClaudeProc({ show: true });
+    procs.add(p);
+    let text = '', done = false;
+    const end = svg => { if (done) return; done = true; clearTimeout(timer); procs.delete(p); p.onEvent = null; p.onExit = null; p.kill(); resolve(svg); };
+    const timer = setTimeout(() => end(null), 30e3);
+    p.onEvent = ev => {
+      if (ev.type === 'stream_event' && ev.event.type === 'content_block_delta' && ev.event.delta?.type === 'text_delta') text += ev.event.delta.text;
+      else if (ev.type === 'result') { const a = text.indexOf('<svg'), b = text.lastIndexOf('</svg>'); end(a >= 0 && b > a ? text.slice(a, b + 6) : null); }
+    };
+    p.onExit = () => end(null);
+    p.send(`Покажи: ${see}\n[Это рисунок для слайда объяснения: диктор как раз говорит об этом. Главное — сразу узнаваемо и понятно; движение — только то, что объясняет (дрожит, течёт, расходятся волны). Без подписей и текста. До 1000 символов. data-unsure не ставь.]`);
+  });
 }
 
 /** Сохранённый ответ: все кадры и голос сразу — проигрыватель покажет их в своём темпе. */

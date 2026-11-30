@@ -1103,8 +1103,9 @@ export class Scene {
   setCamMode(mode) { this.camMode = ['light', 'soft', 'cinema'].includes(mode) ? mode : 'soft'; this._lastShot = null; }
 
   /** Разобрать слайд: по умолчанию — взрывом от середины. */
-  clear(style = 'none', keep = null, flight = 1.5) {
-    if (this.els.size) this.engine.flock(flight);
+  clear(style = 'none', keep = null, flight = 0) {
+    // без взлёта стаей: песок прямо перетекает в шар или в следующие фигуры; при «меньше движения» — растворение
+    if (this.els.size && (flight > 0 || this.engine.still)) this.engine.flock(flight || 0.9);
     this.engine.drift = 0;
     this._camGen = (this._camGen || 0) + 1;
     this.engine.shot(HOME, 1.4);
@@ -1290,9 +1291,7 @@ export class Scene {
    * Фигуры потом собираются прямо из летящей стаи — полёт не продлевается, и голос начинается раньше.
    */
   beginAnswer() {
-    if (this.els.size) return;
-    this.engine.flock(1.3);
-    this.engine.shot(PULLBACK, 2.2);
+    // Шар ждёт первого кадра и сам рассыпается в слайд — без отдельного взлёта стаей (его решение 01.12.2026).
   }
 
   /**
@@ -1320,8 +1319,7 @@ export class Scene {
       await new Promise(r => setTimeout(r, step * 1000));
     }
     if (gen !== this._camGen) return done(false);
-    this.clear('none', null, 1.3);
-    this.engine.shot(PULLBACK, 2.2);
+    this.clear('none', null, 0);                                   // песок цифры перетекает во вводный слайд
     done(true);
   }
 
@@ -1340,9 +1338,7 @@ export class Scene {
     this.clear();
     this.shadowOn = false;
     this.specs.clear();
-    this.engine.flock(1.4);
-    this.engine.shot(PULLBACK, 2.2);
-    this.engine.drift = 1;
+    if (this.engine.still) this.engine.flock(1.4);
     this.groups.set('show', []);
     this._showN = 0;
     const gen = this._camGen;
@@ -1400,6 +1396,12 @@ export class Scene {
     if (!placed) return [];                         // места нет — объект не рисуем, чем накладывать на другие
     if (type === 'scene') {
       const ids = this._addScene(placed, id, delay);
+      // подпись под рисунком (у слайда из нескольких рисунков: «Радость», «Боль», «Страх»)
+      const cap = str(el.label);
+      if (cap && ids.length) {
+        const B = this._box(ids);
+        if (B) ids.push(...this._build({ t: 'text', text: cap, size: 's', x: (B.x0 + B.x1) / 2, y: Math.min(52, B.y1 + 2.2) }, `${id}.cap`, delay + 0.4));
+      }
       if (ids.length) this.groups.set(id, ids); else this.remove(id);
       return ids;
     }
@@ -1771,8 +1773,8 @@ export class Scene {
         const from = e.morph != null ? String(e.morph) : String(e.id), rec = this.engine.byId.get(from);
         if (rec) { keep.add(from); prefer.set(String(e.id), rec.idx.slice()); }
       }
-      this.clear('none', keep, 1.3); base = 0.2;   // фигуры взлетают стаей, камера отъезжает, и из стаи лентами собирается следующий слайд
-      this.engine.shot(PULLBACK, 2.6);
+      // песок прежнего слайда прямо на глазах перетекает в фигуры следующего; при «меньше движения» — растворение
+      this.clear('none', keep, this.engine.still ? 0.9 : 0); base = 0.05;
       this.preferNext = prefer;
       if (lname) { this.layout = LAYOUTS[lname]; this.layoutName = lname; }
       carry();
@@ -1785,9 +1787,9 @@ export class Scene {
     // сколько ещё летит стая: на новом слайде — 1,3 с; на первом — сколько осталось от взлёта по раскадровке (не продлеваем);
     // если раскадровки не было или стая уже села (модель ответила поздно, зритель и так ждал) — короткий взлёт
     const now = this.engine.time, flying = this.engine.flockEnd > now;
-    const FE = newSlide ? 1.3 : flying ? Math.max(0.35, this.engine.flockEnd - now) : 0.5;
-    if (assembling && !newSlide) { base = 0.15; if (!flying) this.engine.shot(PULLBACK, 2.2); }
-    if (assembling) { if (!flying || newSlide) this.engine.flock(FE); this._labelExtra = Math.max(0, FE + 0.35 - base); }
+    const FE = newSlide ? 0.9 : flying ? Math.max(0.35, this.engine.flockEnd - now) : 0.7;   // сколько песок перетекает в новый слайд
+    if (assembling && !newSlide) base = 0.05;                       // шар рассыпается в первый слайд сразу
+    if (assembling) { if (this.engine.still && !flying && !newSlide) this.engine.flock(FE); this._labelExtra = Math.max(0, FE + 0.35 - base); }
     const added = [];
     // строим сначала объекты, потом стрелки (стрелке нужны оба конца); перетекающие объекты начинают сразу
     const when = (e, k) => (this.preferNext?.has(String(e.id)) || e.morph != null ? 0.1 : base + Math.min(0.25, k * 0.03));

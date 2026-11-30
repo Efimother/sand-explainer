@@ -11,6 +11,9 @@ const emojiOf = e => e.emoji ?? e.name ?? e.icon;
 // рисунки, которые модель нарисовала сама (SVG на слайде), — растр заранее, пока звучит предыдущий кадр
 const beatDrawings = b => (b.add || []).filter(e => e && String(e.t || e.type).toLowerCase() === 'scene' && typeof e.svg === 'string');
 const preloadBeat = b => Promise.all([...beatPics(b).map(e => (e.q ? loadIconByWord(e.q) : preloadForm(emojiOf(e)))), ...beatDrawings(b).map(e => scene.preloadScene(e))]);
+// рисунок по описанию «что видно» ещё рисует художник
+const isScene = e => e && String(e.t || e.type).toLowerCase() === 'scene';
+const artPending = b => (b.add || []).some(e => isScene(e) && e.see && typeof e.svg !== 'string' && !Array.isArray(e.parts) && !e._artFail);
 const formsPending = b => beatPics(b).some(e => (e.q ? iconLoading(e.q) : isLoading(emojiOf(e)))) || beatDrawings(b).some(e => !scene.sceneReady(e));
 
 const $ = id => document.getElementById(id);
@@ -18,7 +21,6 @@ const post = (url, body = {}, opts = {}) => fetch(url, { method: 'POST', headers
 const stageEl = $('stage'), statusEl = $('status'), subsEl = $('subs'), railEl = $('rail'), labelsEl = $('labels');
 const crumbsEl = $('crumbs'), timingEl = $('timing'), sourcesEl = $('sources');
 const form = $('askForm'), input = $('q');
-const btnCam = $('btnCam');
 const btnNew = $('btnNew'), btnSearch = $('btnSearch'), btnReplay = $('btnReplay'), btnMute = $('btnMute'), btnTheme = $('btnTheme');
 const btnPause = $('btnPause'), btnBoard = $('btnBoard'), btnRate = $('btnRate'), btnSubs = $('btnSubs'), boardEl = $('board');
 
@@ -89,8 +91,8 @@ function renderCrumbs() {
   btnNew.hidden = S.crumbs.length === 0;
 }
 
-const CAM_LABEL = { light: 'Камера: свет', soft: 'Камера: мягкая', cinema: 'Камера: кино' };
-function renderCam() { btnCam.textContent = CAM_LABEL[S.cam] || CAM_LABEL.soft; scene.setCamMode(S.cam); engine.still = reduceMotion; }
+// Камера закреплена в центре (режим «свет»): внимание ведут свет и появление, кадр не ездит.
+function renderCam() { scene.setCamMode('light'); engine.still = reduceMotion; }
 const SEARCH_LABEL = { auto: 'Поиск: авто', on: 'Поиск: всегда', off: 'Поиск: выкл' };
 function renderSearch() {
   btnSearch.textContent = SEARCH_LABEL[S.search];
@@ -274,6 +276,21 @@ class Player {
 
   onStreamDone() { this.streamDone = true; this.pump(); }
 
+  // Художник прислал рисунок (или не смог): кладём его в кадр; если кадр уже на экране — дорисовываем в слайд.
+  onArt(ev) {
+    this.beats.forEach((b, i) => {
+      for (const e of b?.add || []) {
+        if (String(e.id) !== String(ev.id)) continue;
+        if (ev.error) { e._artFail = true; continue; }
+        if (ev.svg) e.svg = ev.svg; else if (ev.parts) e.parts = ev.parts;
+        const shown = this.cur >= i || this.active?.n === i;
+        scene.preloadScene(e).then(() => {
+          if (shown && scene.specs.has(String(e.id)) && !scene.els.has(String(e.id)) && !scene.groups.has(String(e.id))) scene.addLate([e]);
+        });
+      }
+    });
+  }
+
   // Первый слайд приходит частями: элементы, дописанные моделью к уже пришедшему кадру.
   onAdd(ev) {
     const b = this.beats[ev.i];
@@ -308,6 +325,21 @@ class Player {
     // поток закончился, а звука для кадра нет (сбой озвучки или обрыв ответа) — показываем с субтитрами по таймеру
     if (b && !this.audio[n] && this.streamDone) this.audio[n] = { failed: true };
     if (b) {
+      // кадр с рисунком художника: ждём рисунок (обычно он готов, пока звучали прошлые кадры), но не дольше 8 с
+      if (n > 0 && !b._artWaited && artPending(b)) {        // первый кадр не ждёт: бюджет 5 с, рисунок дорисуется
+        b._artWaited = true; this.waiting = true;
+        const gen = this.gen, t0 = performance.now();
+        let shown = false;
+        const check = () => {
+          if (gen !== this.gen) return;
+          const left = artPending(b) && performance.now() - t0 < 8000;
+          if (left) { if (!shown && performance.now() - t0 > 1000) { shown = true; showStatus('Рисую', { dots: true }); } setTimeout(check, 150); return; }
+          if (shown) hideStatus();
+          this.waiting = false; this.pump();
+        };
+        check();
+        return;
+      }
       if (!b._formsWaited && formsPending(b)) {
         b._formsWaited = true; this.waiting = true;
         const gen = this.gen, t0 = performance.now();
@@ -528,6 +560,7 @@ async function ask(question) {
         break;
       case 'beat': gotBeat = true; player.onBeat(ev); break;
       case 'add': player.onAdd(ev); break;
+      case 'art': player.onArt(ev); break;
       case 'next': S.next = ev.items; break;
       case 'scene-start':
         // сценка приходит по частям: шар взлетает стаей, каждая готовая часть рисунка сразу собирается из песка
@@ -644,11 +677,6 @@ document.addEventListener('keydown', e => {
   else if (e.code === 'ArrowLeft' && player.beats.length) { e.preventDefault(); player.seek(Math.max(0, player.at - (player.active ? 1 : 2))); }
 });
 
-btnCam.addEventListener('click', () => {
-  S.cam = { soft: 'light', light: 'cinema', cinema: 'soft' }[S.cam] || 'soft';
-  store.set('cam', S.cam);
-  renderCam();
-});
 
 btnSearch.addEventListener('click', () => {
   S.search = { auto: 'on', on: 'off', off: 'auto' }[S.search];

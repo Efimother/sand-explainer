@@ -83,3 +83,13 @@ test('сохранённые ответы: тот же вопрос — тот �
   assert.equal(A.wantsFresh('Как работает DNS?'), false);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('немой кадр: фраза о том, чего на экране нет', async () => {
+  const { validateScript } = await import('../lib/validate.mjs');
+  const kinds = validateScript([
+    { say: 'Кот урчит, когда доволен.', layout: 'focus', add: [{ id: 'cat', t: 'pic', label: 'Кот' }, { id: 'c', t: 'card', title: 'Урчание', rows: ['25–150 Гц'] }], focus: ['cat'] },
+    { say: 'Мышцы гортани быстро дрожат.', focus: ['c'] },
+    { say: 'Гортань дрожит и рождает звук.', layout: 'zoom', add: [{ id: 'lx', t: 'scene', see: 'гортань кота, связки дрожат' }], focus: ['lx'] },
+  ]).issues.filter(x => x.kind === 'mute').map(x => x.i);
+  assert.deepEqual(kinds, [1]);                                     // второй кадр «немой», третий — нет
+});
